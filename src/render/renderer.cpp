@@ -3597,9 +3597,8 @@ void Renderer::set_ocean(const OceanDesc &desc) {
     if (sanitized.enabled && !was_enabled) {
         impl_->env.enabled = true;
         impl_->environment->set_image(fx::ocean_sky_environment());
-        const auto sky = fx::sky_environment(0.0f, 0.0f); // the horizon band, a representative flat colour
-        const size_t mid = size_t(sky.height / 2) * sky.width + sky.width / 2;
-        set_background(sky.rgb[mid * 3], sky.rgb[mid * 3 + 1], sky.rgb[mid * 3 + 2], 1.0f);
+        const auto horizon = fx::ocean_horizon_color();
+        set_background(horizon[0], horizon[1], horizon[2], 1.0f);
         impl_->env_touched_by_host = false; // set_background() above marks it touched; this is still ours
     } else if (!sanitized.enabled && was_enabled) {
         impl_->env.enabled = false;

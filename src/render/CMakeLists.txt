@@ -225,6 +225,21 @@ else()
         )
     endif()
 
+    # The ocean on a synthetic jacket-like structure: stills (off / on, eye level / from above, low / high
+    # quality) and per-tier frame timings (ocean_demo.cpp).
+    add_executable(adacpp_render_ocean_demo ocean_demo.cpp)
+    target_link_libraries(
+        adacpp_render_ocean_demo
+        PRIVATE adacpp_render_headless
+    )
+    if(UNIX AND NOT APPLE)
+        target_link_libraries(adacpp_render_ocean_demo PRIVATE dl pthread m)
+        set_target_properties(
+            adacpp_render_ocean_demo
+            PROPERTIES BUILD_RPATH "$ENV{CONDA_PREFIX}/lib"
+        )
+    endif()
+
     add_executable(adacpp_render cli_main.cpp)
     target_link_libraries(adacpp_render PRIVATE adacpp_render_headless)
     if(UNIX AND NOT APPLE)

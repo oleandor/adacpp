@@ -225,6 +225,10 @@ std::array<float, 3> ocean_sun_direction();
 // ocean_sun_direction(), as the equirectangular image sky_environment bakes (same sun, converted into the
 // environment's own +y-up frame for the renderer's default EnvironmentDes::up = {0, 0, 1}, rotation = 0).
 EnvImage ocean_sky_environment(float haze = 0.3f, uint32_t width = 512, uint32_t height = 256);
+// A flat stand-in for ocean_sky_environment(), for Renderer::set_background (which takes one colour, not an
+// image): the same horizon band, but never the sun disk itself (sky_environment's own horizon colour alone
+// would risk landing exactly on the sun at some azimuths; this does not sample the image at all).
+std::array<float, 3> ocean_horizon_color(float haze = 0.3f);
 
 // A procedural clear-sky environment (sun, Rayleigh-ish blue gradient to the zenith, a hazy horizon band)
 // in the same equirectangular, +y-up frame as studio_environment: the ocean's background and the source of

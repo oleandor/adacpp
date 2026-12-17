@@ -525,8 +525,10 @@ fn foamPattern(xy: vec2<f32>, t: f32) -> f32 {
 
   // Foam: instantaneous crest breaking from the Jacobian fold (no persistent clipmap -- Phase 1 drops
   // web-ocean's advected, temporally-decaying foam; see the hand-back notes), broken up by the noise
-  // texture so it is not a flat wash.
-  let fresh = clamp((1.0 - J) * 6.0, 0.0, 1.0);
+  // texture so it is not a flat wash. The fold has to be fairly severe (J well below 1, a crest actually
+  // overtaking itself) before any foam shows, so whitecaps stay scattered instead of a flat wash over the
+  // whole, merely choppy, surface.
+  let fresh = clamp((0.55 - J) * 4.0, 0.0, 1.0);
   let cover = clamp(fresh * U.misc.w, 0.0, 1.5);
   let pat = foamPattern(xy, U.center.w);
   let fw = fwidth(pat) + 0.03;

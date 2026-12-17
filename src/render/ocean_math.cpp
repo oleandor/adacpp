@@ -167,6 +167,11 @@ EnvImage ocean_sky_environment(float haze, uint32_t width, uint32_t height) {
     return sky_environment(kSunElevation, kPi * 0.5f - kSunAzimuth, haze, width, height);
 }
 
+std::array<float, 3> ocean_horizon_color(float haze) {
+    haze = std::clamp(haze, 0.0f, 1.0f);
+    return {0.55f + 0.30f * haze, 0.62f + 0.20f * haze, 0.72f}; // sky_environment's own `horizon`
+}
+
 EnvImage sky_environment(float sun_elevation, float sun_azimuth, float haze, uint32_t width, uint32_t height) {
     haze = std::clamp(haze, 0.0f, 1.0f);
     EnvImage img;
