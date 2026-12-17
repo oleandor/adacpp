@@ -43,5 +43,8 @@ EnvironmentDesc environment_from_json(const std::string &json);
 PointLightDesc point_light_from_json(const std::string &json);
 EmitterDesc emitter_from_json(const std::string &json);
 EmissiveRampDesc emissive_ramp_from_json(const std::string &json);
+// effects.h's OceanDesc; not part of the "ada_effects" GLB schema (the ocean is a viewer-level setting,
+// not authored per model) -- only a host's own JSON, as Renderer::set_ocean's embind binding takes.
+OceanDesc ocean_from_json(const std::string &json);
 
 } // namespace adacpp::render

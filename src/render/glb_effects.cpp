@@ -366,6 +366,26 @@ EmitterDesc emitter_from_json(const std::string &text) {
 EmissiveRampDesc emissive_ramp_from_json(const std::string &text) {
     return from_json(text, [](const json &o) { return read_ramp(o); });
 }
+OceanDesc ocean_from_json(const std::string &text) {
+    return from_json(text, [](const json &o) {
+        OceanDesc d;
+        d.enabled = flag(o, "enabled", true);
+        d.level_z = num(o, "levelZ", d.level_z);
+        d.wind_speed = num(o, "windSpeed", d.wind_speed);
+        d.wind_direction = num(o, "windDirection", d.wind_direction);
+        d.fetch = num(o, "fetch", d.fetch);
+        d.swell_hs = num(o, "swellHs", d.swell_hs);
+        d.swell_direction = num(o, "swellDirection", d.swell_direction);
+        d.swell_period = num(o, "swellPeriod", d.swell_period);
+        d.water_color = vec3(o, "waterColor", d.water_color);
+        d.absorption = num(o, "absorption", d.absorption);
+        d.opacity = num(o, "opacity", d.opacity);
+        d.patch_size = num(o, "patchSize", d.patch_size);
+        if (o.contains("quality") && o["quality"].is_string())
+            d.quality = o["quality"].get<std::string>() == "high" ? OceanQuality::High : OceanQuality::Low;
+        return sanitize_ocean(d);
+    });
+}
 
 void remove_effects(Renderer &renderer, const EffectHandles &h) {
     auto quietly = [](auto &&f) {

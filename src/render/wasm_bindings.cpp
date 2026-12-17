@@ -322,6 +322,12 @@ public:
     void reset_environment_map() {
         renderer_->reset_environment_map();
     }
+    // {enabled, levelZ, windSpeed (m/s), windDirection (radians), fetch (m), swellHs (m), swellDirection
+    // (radians), swellPeriod (s), waterColor: [r, g, b], absorption, opacity, patchSize (m),
+    // quality: "low" | "high"}; sanitized (fx::sanitize_ocean), so bad values fall back rather than throw.
+    void set_ocean(emscripten::val settings) {
+        renderer_->set_ocean(ocean_from_json(to_json(settings)));
+    }
     // The clock of every effect (seconds); animating(): whether the page should keep drawing frames.
     void set_time(double seconds) {
         renderer_->set_time(seconds);
@@ -887,6 +893,7 @@ EMSCRIPTEN_BINDINGS(adacpp_render) {
         .function("setEnvironmentHdr", &WebRenderer::set_environment_hdr)
         .function("setEnvironmentMap", &WebRenderer::set_environment_map)
         .function("resetEnvironmentMap", &WebRenderer::reset_environment_map)
+        .function("setOcean", &WebRenderer::set_ocean)
         .function("setTime", &WebRenderer::set_time)
         .function("animating", &WebRenderer::animating)
         .function("addPointLight", &WebRenderer::add_point_light)
