@@ -13,6 +13,7 @@
 #include <meshoptimizer.h>
 
 #include "effects_gpu.h"
+#include "ocean_gpu.h"
 #include "shaders.h"
 
 namespace adacpp::render {
@@ -1187,6 +1188,10 @@ struct Renderer::Impl {
     std::unique_ptr<detail::Environment> environment;
     std::unique_ptr<detail::PostChain> post_chain; // made when HDR is first switched on
     std::unique_ptr<detail::Particles> particles;  // made when the first emitter is drawn
+    std::unique_ptr<detail::Ocean> ocean_sys;
+    // Once the host calls set_environment[_map|_hdr]/reset_environment_map/set_background itself, set_ocean
+    // stops touching the environment / background on its own: see Renderer::set_ocean's comment.
+    bool env_touched_by_host = false;
 
     bool hdr() const {
         return post.hdr;
@@ -1216,6 +1221,7 @@ struct Renderer::Impl {
         wgpuDeviceAddRef(device);
         cache = DeviceCache::acquire(device);
         environment = std::make_unique<detail::Environment>(device, queue, cache->env_layout.get());
+        ocean_sys = std::make_unique<detail::Ocean>(device, queue, cache->frame_layout.get(), environment->layout());
         ramps_buf =
             make_buffer(kRampSlots * kRampBytes, WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst, "adacpp.ramps");
         dummy = make_buffer(16, WGPUBufferUsage_Storage, "adacpp.dummy");
@@ -2278,6 +2284,8 @@ struct Renderer::Impl {
 
     // Whether anything drawn changes with time() now (see Renderer::animating).
     bool animating() const {
+        if (ocean_sys->enabled())
+            return true;
         for (const auto &p : lights)
             if (p && p->enabled && p->flicker > 0.0f && time >= p->start && time <= p->end)
                 return true;
@@ -3033,6 +3041,7 @@ struct Renderer::Impl {
 
         WGPUCommandEncoderDescriptor ed = WGPU_COMMAND_ENCODER_DESCRIPTOR_INIT;
         WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(device, &ed);
+        ocean_sys->simulate(enc, time, {cam[0], cam[1], cam[2]});
         if (cull_occlusion && item_count > 0 && scene_triangles >= kOcclusionMinTriangles)
             encode_gpu_culled(enc, scene_target, view_proj, cam, st);
         else
@@ -3100,6 +3109,13 @@ struct Renderer::Impl {
         d.lists(false, false, list_in_view);
         draw_caps(d, view_proj);
         wgpuRenderPassEncoderSetBindGroup(pass, 0, frame_bind.get(), 0, nullptr);
+        if (ocean_sys->enabled()) {
+            ocean_sys->draw(pass, frame_bind.get(), environment->bind(), scene_format(), depth_format, kSampleCount);
+            // It just changed bind groups 1 / 2 behind the Drawer's back: make it rebind (as draw_quads() /
+            // draw_particles() already do below) instead of trusting its "nothing changed" cache.
+            d.bound = nullptr;
+            d.bound_geom = nullptr;
+        }
         d.blended(nullptr, list_in_view);
         const bool drew_particles = draw_particles(pass, st);
         if (draw_quads(pass, st, false) || drew_particles) {
@@ -3189,6 +3205,12 @@ struct Renderer::Impl {
         late.lists(false, false, &in_view_scratch);
         draw_caps(late, view_proj);
         wgpuRenderPassEncoderSetBindGroup(pass, 0, frame_bind_late.get(), 0, nullptr);
+        if (ocean_sys->enabled()) {
+            ocean_sys->draw(pass, frame_bind_late.get(), environment->bind(), scene_format(), depth_format,
+                            kSampleCount);
+            late.bound = nullptr;
+            late.bound_geom = nullptr;
+        }
         late.blended(args_late_buf.get(), &in_view_scratch);
         if (draw_particles(pass, st)) {
             late.bound = nullptr;
@@ -3531,6 +3553,7 @@ const PostSettings &Renderer::post() const {
 
 void Renderer::set_environment(const EnvironmentDesc &env) {
     impl_->env = env;
+    impl_->env_touched_by_host = true;
 }
 
 const EnvironmentDesc &Renderer::environment() const {
@@ -3545,14 +3568,49 @@ void Renderer::set_environment_map(const float *rgb, uint32_t width, uint32_t he
     img.height = height;
     img.rgb.assign(rgb, rgb + size_t(width) * height * 3);
     impl_->environment->set_image(std::move(img));
+    impl_->env_touched_by_host = true;
 }
 
 void Renderer::set_environment_hdr(const uint8_t *bytes, size_t size) {
     impl_->environment->set_image(fx::decode_hdr(bytes, size));
+    impl_->env_touched_by_host = true;
 }
 
 void Renderer::reset_environment_map() {
     impl_->environment->set_image(fx::EnvImage{});
+    impl_->env_touched_by_host = true;
+}
+
+// While the ocean is on and the host has not touched the environment / background itself (see
+// env_touched_by_host), it supplies the environment's image (a procedural sky: fx::ocean_sky_environment)
+// and a representative background colour sampled from it, and switches the environment on so the ocean
+// (and the model's own surfaces) pick up its IBL; turning the ocean off, under the same condition, puts
+// the environment and background back to the renderer's own defaults. Once the host calls set_environment,
+// set_environment_map, set_environment_hdr, reset_environment_map or set_background, this stops: from then
+// on the ocean draws against whatever the host has set, untouched.
+void Renderer::set_ocean(const OceanDesc &desc) {
+    const OceanDesc sanitized = sanitize_ocean(desc);
+    const bool was_enabled = impl_->ocean_sys->enabled();
+    impl_->ocean_sys->set_desc(sanitized);
+    if (impl_->env_touched_by_host)
+        return;
+    if (sanitized.enabled && !was_enabled) {
+        impl_->env.enabled = true;
+        impl_->environment->set_image(fx::ocean_sky_environment());
+        const auto sky = fx::sky_environment(0.0f, 0.0f); // the horizon band, a representative flat colour
+        const size_t mid = size_t(sky.height / 2) * sky.width + sky.width / 2;
+        set_background(sky.rgb[mid * 3], sky.rgb[mid * 3 + 1], sky.rgb[mid * 3 + 2], 1.0f);
+        impl_->env_touched_by_host = false; // set_background() above marks it touched; this is still ours
+    } else if (!sanitized.enabled && was_enabled) {
+        impl_->env.enabled = false;
+        impl_->environment->set_image(fx::EnvImage{});
+        set_background(0.2235f, 0.2235f, 0.2235f, 1.0f); // #393939, the viewer's own default
+        impl_->env_touched_by_host = false;
+    }
+}
+
+const OceanDesc &Renderer::ocean() const {
+    return impl_->ocean_sys->desc();
 }
 
 void Renderer::set_time(double seconds) {
@@ -3652,6 +3710,7 @@ void Renderer::set_background(float r, float g, float b, float a) {
     impl_->clear[1] = g;
     impl_->clear[2] = b;
     impl_->clear[3] = a;
+    impl_->env_touched_by_host = true;
 }
 
 void Renderer::set_clip_planes(const float *planes, size_t count) {

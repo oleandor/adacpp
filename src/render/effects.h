@@ -57,6 +57,51 @@ struct EnvironmentDesc {
     std::array<float, 3> up{0, 0, 1};
 };
 
+// Quality tier for the ocean's FFT simulation: how many cascades (octaves of the Tessendorf spectrum,
+// each a finer patch of the sea) are simulated and at what resolution. Low is the default: cheap enough
+// for an integrated GPU; High matches a capable discrete GPU.
+enum class OceanQuality : uint32_t {
+    Low = 0,  // 3 cascades, 128x128 each
+    High = 1, // 6 cascades, 256x256 each (web-ocean's own tiering)
+};
+
+// A wind-driven sea with one swell train, simulated with a Tessendorf FFT spectrum (ported from the MIT
+// licensed web-ocean project; see ocean_shaders.h and NOTICE) and drawn as a surface after the opaque model
+// and before the transparent one, against the renderer's own depth buffer: a structure above `level_z` is
+// never touched (it was already drawn, and the ocean fails the depth test there); a structure below it is
+// seen through the water, tinted and faded with distance travelled underwater (Beer-Lambert in `water_color`
+// / `absorption`), or hidden entirely in deep water. The world is z-up: `level_z` is the still water level
+// along world z, and wind/swell directions are radians measured in the world's xy (horizontal) plane.
+//
+// Driven by the same wind/swell/fetch parameters web-ocean exposes (not significant height / peak period
+// directly): `swell_hs` is the swell's own significant height, independent of the wind sea it rides on.
+struct OceanDesc {
+    bool enabled = false;
+    float level_z = 0.0f;         // still water level, world z (metres)
+    float wind_speed = 8.0f;      // m/s at 10 m, 2..20 (JONSWAP fetch-limited wind sea)
+    float wind_direction = 0.0f;  // radians, the direction the wind blows towards, world xy
+    float fetch = 300000.0f;      // metres, the open water the wind has blown over (shapes the wind sea)
+    float swell_hs = 0.0f;        // metres, 0 = no swell
+    float swell_direction = 0.0f; // radians, world xy
+    float swell_period = 10.0f;   // seconds, the swell's peak period
+    // Absorption (Beer-Lambert, per metre, linear RGB) of a submerged structure's colour into `water_color`
+    // with depth travelled underwater along the view ray; higher = murkier, shorter visible depth.
+    std::array<float, 3> water_color{0.02f, 0.08f, 0.11f}; // linear RGB, the colour deep water fades to
+    float absorption = 0.12f;                              // 1/m
+    // The surface's own alpha where there is nothing beneath it to tint (open sea, or the far background):
+    // 1 = opaque deep-water look: < 1 lets a little of the background show at the horizon.
+    float opacity = 1.0f;
+    OceanQuality quality = OceanQuality::Low;
+    // World-space side length of the simulated tile (metres); it repeats (FFT spectra are periodic), so this
+    // is how far apart the repeat is seen, not a hard limit on the drawn surface.
+    float patch_size = 400.0f;
+};
+
+// Clamps every field of an OceanDesc to the range the simulation and shading are valid and stable over
+// (never NaN/negative where that would divide by zero or break the FFT), and defaults a non-positive
+// `patch_size` / `swell_period` / `fetch`. Pure data validation, no GPU: Renderer::set_ocean applies it.
+OceanDesc sanitize_ocean(const OceanDesc &desc);
+
 // A point light, three.js' PointLight: `intensity` in candela, falling off as 1 / distance^decay and to
 // zero at `range` (0 = no cutoff). `flicker` 0..1 modulates the intensity with seeded noise in time
 // (flicker_value), `flicker_rate` Hz its fastest variation. On only between `start` and `end` seconds of
@@ -171,6 +216,37 @@ EnvImage decode_hdr(const uint8_t *bytes, size_t size);
 EnvImage studio_environment(uint32_t width = 512, uint32_t height = 256);
 // Box-filtered to width x height (any size in, power-of-two sizes out are what the renderer uses).
 EnvImage resample(const EnvImage &src, uint32_t width, uint32_t height);
+
+// A fixed, pleasant sun position (used consistently for the ocean's own lighting -- Ocean::draw's sun
+// glitter and diffuse term, ocean_shaders.h's `U.sun` -- and for ocean_sky_environment below, shown as the
+// background and sky reflection while the ocean is on: the two must agree, or the glitter would not line
+// up with the bright spot in its own reflection). World xyz, z-up, unit length.
+std::array<float, 3> ocean_sun_direction();
+// ocean_sun_direction(), as the equirectangular image sky_environment bakes (same sun, converted into the
+// environment's own +y-up frame for the renderer's default EnvironmentDes::up = {0, 0, 1}, rotation = 0).
+EnvImage ocean_sky_environment(float haze = 0.3f, uint32_t width = 512, uint32_t height = 256);
+
+// A procedural clear-sky environment (sun, Rayleigh-ish blue gradient to the zenith, a hazy horizon band)
+// in the same equirectangular, +y-up frame as studio_environment: the ocean's background and the source of
+// its sky reflection (Renderer uses this, not the Hillaire multi-scatter LUTs web-ocean's own sky.js
+// builds, which are not ported -- see ocean_shaders.h). `sun_elevation` / `sun_azimuth` in radians above /
+// around the horizon (environment frame); `haze` 0..1 thickens the horizon band and desaturates the sun.
+EnvImage sky_environment(float sun_elevation, float sun_azimuth, float haze = 0.3f, uint32_t width = 512,
+                          uint32_t height = 256);
+
+// The ocean's spectrum, ported to the CPU from ocean_shaders.h's SIM_INIT so it can be unit-tested without a
+// GPU (see the note above fx::flicker_value): JONSWAP fetch-limited wind sea plus a narrow swell, with
+// Donelan-Banner directional spreading. `k`: wavenumber vector, 1/m; `theta`: its direction minus the wind
+// (or swell) direction, radians. Returns the (one-sided, directional) variance spectral density, m^2*s/rad.
+float jonswap_spectrum(float omega, float omega_peak, float alpha, float gamma);
+float donelan_banner_spread(float theta, float omega, float omega_peak);
+// The wind sea's omega_peak (rad/s) and Phillips-style scale alpha for a fetch-limited JONSWAP sea, from
+// wind speed U10 (m/s) and fetch (m) -- the Hasselmann et al. (1976) fetch relations SIM_INIT uses.
+float jonswap_peak_omega(float wind_speed, float fetch);
+float jonswap_alpha(float wind_speed, float fetch);
+// The total directional spectrum S(k) at wavevector `k` (1/m) for the sea OceanDesc describes (wind sea +
+// swell, each spread about its own direction), as SIM_INIT's `spectrum()` computes it.
+float ocean_spectrum(const std::array<float, 2> &k, const OceanDesc &desc);
 
 } // namespace fx
 

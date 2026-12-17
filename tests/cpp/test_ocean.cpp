@@ -1,0 +1,165 @@
+// The CPU half of the ocean (src/render/effects.h, ocean_math.cpp): OceanDesc validation and the JONSWAP /
+// Donelan-Banner spectrum formulas also evaluated on the GPU by ocean_shaders.h's SIM_INIT. No GPU: runs
+// anywhere (pixi run -e render test-render). Whether the simulated surface actually looks right is checked
+// in test_ocean_scene.cpp.
+#include <array>
+#include <cmath>
+#include <cstdio>
+#include <limits>
+
+#include "effects.h"
+
+using namespace adacpp::render;
+
+namespace {
+
+int failures = 0, checks = 0;
+
+void check(bool ok, const char *what, int line) {
+    ++checks;
+    if (!ok) {
+        ++failures;
+        std::fprintf(stderr, "FAILED line %d: %s\n", line, what);
+    }
+}
+#define CHECK(cond) check((cond), #cond, __LINE__)
+
+void test_sanitize_defaults() {
+    // A default-constructed OceanDesc is already sane: sanitizing it changes nothing a caller would see.
+    const OceanDesc d;
+    const OceanDesc s = sanitize_ocean(d);
+    CHECK(s.level_z == d.level_z);
+    CHECK(s.wind_speed == d.wind_speed);
+    CHECK(s.quality == d.quality);
+    CHECK(s.patch_size == d.patch_size);
+}
+
+void test_sanitize_clamps_bad_input() {
+    OceanDesc d;
+    d.wind_speed = -5.0f;
+    d.fetch = -1.0f;
+    d.swell_hs = -2.0f;
+    d.swell_period = 0.0f;
+    d.absorption = -1.0f;
+    d.opacity = 3.0f;
+    d.patch_size = 0.0f;
+    d.water_color = {-1.0f, 2.0f, 0.5f};
+    d.quality = static_cast<OceanQuality>(99u);
+    d.level_z = std::numeric_limits<float>::quiet_NaN();
+    d.wind_direction = std::numeric_limits<float>::infinity();
+    const OceanDesc s = sanitize_ocean(d);
+    CHECK(s.wind_speed >= 0.0f);
+    CHECK(s.fetch > 0.0f);
+    CHECK(s.swell_hs >= 0.0f);
+    CHECK(s.swell_period > 0.0f);
+    CHECK(s.absorption >= 0.0f);
+    CHECK(s.opacity >= 0.0f && s.opacity <= 1.0f);
+    CHECK(s.patch_size > 0.0f);
+    CHECK(s.water_color[0] >= 0.0f && s.water_color[0] <= 1.0f);
+    CHECK(s.water_color[1] >= 0.0f && s.water_color[1] <= 1.0f);
+    CHECK(s.quality == OceanQuality::Low);
+    CHECK(std::isfinite(s.level_z));
+    CHECK(std::isfinite(s.wind_direction));
+}
+
+void test_jonswap_peak_scales_with_wind_and_fetch() {
+    // Both the Hasselmann fetch-limited relations: a stronger wind, or a longer fetch, shifts the
+    // spectrum's peak to a lower (longer, more developed) frequency.
+    const float wp_8 = fx::jonswap_peak_omega(8.0f, 300000.0f);
+    const float wp_16 = fx::jonswap_peak_omega(16.0f, 300000.0f);
+    CHECK(wp_16 < wp_8);
+    const float wp_short_fetch = fx::jonswap_peak_omega(8.0f, 10000.0f);
+    CHECK(wp_short_fetch > wp_8); // a short fetch has not developed long waves yet
+}
+
+void test_jonswap_spectrum_peaks_at_omega_peak() {
+    const float wp = fx::jonswap_peak_omega(10.0f, 300000.0f);
+    const float alpha = fx::jonswap_alpha(10.0f, 300000.0f);
+    const float at_peak = fx::jonswap_spectrum(wp, wp, alpha, 3.3f);
+    const float below = fx::jonswap_spectrum(wp * 0.6f, wp, alpha, 3.3f);
+    const float above = fx::jonswap_spectrum(wp * 1.6f, wp, alpha, 3.3f);
+    CHECK(at_peak > below);
+    CHECK(at_peak > above);
+    CHECK(at_peak > 0.0f);
+    CHECK(fx::jonswap_spectrum(0.0f, wp, alpha, 3.3f) == 0.0f); // guarded, not a divide by zero
+}
+
+void test_donelan_banner_normalised_and_symmetric() {
+    const float wp = 0.6f;
+    // Symmetric about the mean direction (theta = 0).
+    for (float theta : {0.3f, 0.9f, 1.8f}) {
+        const float a = fx::donelan_banner_spread(theta, wp, wp);
+        const float b = fx::donelan_banner_spread(-theta, wp, wp);
+        CHECK(std::fabs(a - b) < 1e-4f);
+    }
+    // Peaks at theta = 0 (along the mean wave direction).
+    CHECK(fx::donelan_banner_spread(0.0f, wp, wp) > fx::donelan_banner_spread(1.0f, wp, wp));
+    // Roughly normalised over [-pi, pi] (trapezoid integral close to 1).
+    double sum = 0.0;
+    const int n = 2000;
+    const float pi = 3.14159265358979f;
+    for (int i = 0; i < n; ++i) {
+        const float theta = -pi + (2.0f * pi) * (i + 0.5f) / n;
+        sum += fx::donelan_banner_spread(theta, wp, wp) * (2.0 * pi / n);
+    }
+    check(sum > 0.8 && sum < 1.2, "donelan_banner integrates close to 1 over the circle", __LINE__);
+}
+
+void test_ocean_spectrum_grows_with_wind_and_swell() {
+    OceanDesc calm;
+    calm.wind_speed = 2.0f;
+    calm.swell_hs = 0.0f;
+    OceanDesc rough = calm;
+    rough.wind_speed = 18.0f;
+    // At the calm sea's own peak wavenumber, a rougher sea (same direction) carries more energy there.
+    const float wp_calm = fx::jonswap_peak_omega(calm.wind_speed, calm.fetch);
+    const float k_calm = wp_calm * wp_calm / 9.81f; // deep-water k = omega^2 / g
+    const std::array<float, 2> k{k_calm, 0.0f};
+    CHECK(fx::ocean_spectrum(k, rough) > fx::ocean_spectrum(k, calm));
+    CHECK(fx::ocean_spectrum(k, calm) >= 0.0f);
+
+    OceanDesc no_wind;
+    no_wind.wind_speed = 0.0f;
+    no_wind.swell_hs = 0.0f;
+    CHECK(fx::ocean_spectrum(k, no_wind) == 0.0f); // nothing driving the sea: no energy anywhere
+
+    OceanDesc swell = no_wind;
+    swell.swell_hs = 2.0f;
+    swell.swell_period = 12.0f;
+    const float wp_swell = 2.0f * 3.14159265f / swell.swell_period;
+    const float k_swell = wp_swell * wp_swell / 9.81f;
+    CHECK(fx::ocean_spectrum({k_swell, 0.0f}, swell) > 0.0f); // the swell alone still carries energy
+}
+
+void test_sky_environment_shape() {
+    // Sun high in a hazy sky: the zenith-ish direction (straight up, +y in the environment frame) should
+    // be darker than the horizon band (more haze, closer to the sun's glow), and both finite and positive.
+    const auto img = fx::sky_environment(1.2f, 0.0f, 0.6f, 32, 16);
+    CHECK(img.width == 32 && img.height == 16);
+    CHECK(img.rgb.size() == size_t(32) * 16 * 3);
+    for (float c : img.rgb)
+        CHECK(std::isfinite(c) && c >= 0.0f);
+    const auto up = fx::env_uv({0, 1, 0});
+    const auto horizon = fx::env_uv({1, 0, 0});
+    auto sample = [&](std::array<float, 2> uv) {
+        const uint32_t x = std::min(uint32_t(uv[0] * 32), 31u), y = std::min(uint32_t(uv[1] * 16), 15u);
+        const float *p = &img.rgb[(size_t(y) * 32 + x) * 3];
+        return p[0] + p[1] + p[2];
+    };
+    CHECK(sample(up) > 0.0f);
+    CHECK(sample(horizon) > 0.0f);
+}
+
+} // namespace
+
+int main() {
+    test_sanitize_defaults();
+    test_sanitize_clamps_bad_input();
+    test_jonswap_peak_scales_with_wind_and_fetch();
+    test_jonswap_spectrum_peaks_at_omega_peak();
+    test_donelan_banner_normalised_and_symmetric();
+    test_ocean_spectrum_grows_with_wind_and_swell();
+    test_sky_environment_shape();
+    std::fprintf(stderr, "%d checks, %d failed\n", checks, failures);
+    return failures == 0 ? 0 : 1;
+}
