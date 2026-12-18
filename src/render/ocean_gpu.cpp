@@ -199,6 +199,22 @@ struct Ocean::Impl {
     BufferRef ocean_uniform;
     BindGroupRef ocean_bind;
 
+    // The planar reflection (group 3, exclusively the ocean's own -- see ocean_gpu.h's OceanReflection and
+    // the draw() doc comment). `reflect_bind` binds whatever `reflect_bound_view` currently is: the real
+    // reflection colour view once Renderer::Impl has one, or `reflect_dummy_view` (a 1x1 transparent black
+    // texture, built once) while it is off/not ready, so the pipeline always has something valid at group
+    // 3 and the shader's own alpha-as-silhouette test (reflect_dummy's alpha = 0) falls back to the sky/
+    // IBL term with no separate "is this on" branch needed. Rebuilt only when the bound view actually
+    // changes (resize, or the reflection switching on/off) -- a raw pointer comparison, like Drawer's own
+    // bound-pipeline/bound-geometry caches.
+    BindGroupLayoutRef reflect_layout;
+    SamplerRef reflect_sampler; // clamp-to-edge: no wrap bleed at the reflection target's screen edges
+    BufferRef reflect_uniform;  // the mirrored camera's view_proj (mat4x4)
+    TextureRef reflect_dummy_tex;
+    TextureViewRef reflect_dummy_view;
+    BindGroupRef reflect_bind;
+    WGPUTextureView reflect_bound_view = nullptr;
+
     // The sky background (perspective only; see draw_sky's comment).
     BindGroupLayoutRef sky_layout;
     PipelineLayoutRef sky_pipeline_layout;
@@ -223,8 +239,64 @@ struct Ocean::Impl {
         sd.mipmapFilter = WGPUMipmapFilterMode_Linear;
         sim_sampler.reset(wgpuDeviceCreateSampler(device, &sd));
         build_foam();
+        build_reflect_layout(); // before build_ocean_layout(): the ocean pipeline's layout references it
         build_ocean_layout();
         build_sky_layout();
+    }
+
+    void build_reflect_layout() {
+        WGPUSamplerDescriptor sd = WGPU_SAMPLER_DESCRIPTOR_INIT;
+        sd.label = sv("adacpp.ocean_reflect_sampler");
+        sd.addressModeU = WGPUAddressMode_ClampToEdge;
+        sd.addressModeV = WGPUAddressMode_ClampToEdge;
+        sd.magFilter = WGPUFilterMode_Linear;
+        sd.minFilter = WGPUFilterMode_Linear;
+        reflect_sampler.reset(wgpuDeviceCreateSampler(device, &sd));
+
+        reflect_dummy_tex = make_texture(device, 1, 1, 1, WGPUTextureFormat_RGBA8Unorm,
+                                        WGPUTextureUsage_TextureBinding | WGPUTextureUsage_CopyDst,
+                                        "adacpp.ocean_reflect_dummy");
+        reflect_dummy_view.reset(wgpuTextureCreateView(reflect_dummy_tex.get(), nullptr));
+        const uint8_t zero[4] = {0, 0, 0, 0}; // alpha 0: the shader's silhouette test falls back to sky/IBL
+        WGPUTexelCopyTextureInfo dst = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
+        dst.texture = reflect_dummy_tex.get();
+        WGPUTexelCopyBufferLayout layout = WGPU_TEXEL_COPY_BUFFER_LAYOUT_INIT;
+        layout.bytesPerRow = 4;
+        layout.rowsPerImage = 1;
+        WGPUExtent3D size = {1, 1, 1};
+        wgpuQueueWriteTexture(queue, &dst, zero, sizeof(zero), &layout, &size);
+
+        reflect_uniform =
+            make_buffer(device, 64, WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst, "adacpp.ocean_reflect_u");
+
+        WGPUBindGroupLayoutEntry e[3] = {};
+        for (auto &x : e)
+            x = WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
+        e[0].binding = 0;
+        e[0].visibility = WGPUShaderStage_Fragment;
+        e[0].buffer.type = WGPUBufferBindingType_Uniform;
+        e[1].binding = 1;
+        e[1].visibility = WGPUShaderStage_Fragment;
+        e[1].texture.sampleType = WGPUTextureSampleType_Float;
+        e[1].texture.viewDimension = WGPUTextureViewDimension_2D;
+        e[2].binding = 2;
+        e[2].visibility = WGPUShaderStage_Fragment;
+        e[2].sampler.type = WGPUSamplerBindingType_Filtering;
+        WGPUBindGroupLayoutDescriptor ld = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
+        ld.label = sv("adacpp.ocean_reflect_layout");
+        ld.entryCount = 3;
+        ld.entries = e;
+        reflect_layout.reset(wgpuDeviceCreateBindGroupLayout(device, &ld));
+
+        rebuild_reflect_bind(reflect_dummy_view.get());
+    }
+
+    void rebuild_reflect_bind(WGPUTextureView view) {
+        reflect_bind = make_bind(device, reflect_layout.get(),
+                                 {buffer_entry(0, reflect_uniform.get()), view_entry(1, view),
+                                  sampler_entry(2, reflect_sampler.get())},
+                                 "adacpp.ocean_reflect_bind");
+        reflect_bound_view = view;
     }
 
     void build_foam() {
@@ -301,9 +373,11 @@ struct Ocean::Impl {
 
         WGPUPipelineLayoutDescriptor pld = WGPU_PIPELINE_LAYOUT_DESCRIPTOR_INIT;
         // group 1 = the ocean's own data, group 2 = environment (the SAME slot number the main pipeline
-        // uses for it, and the SAME bind group object -- see ocean_gpu.h's constructor comment for why).
-        WGPUBindGroupLayout layouts[3] = {frame_layout, ocean_layout.get(), env_layout};
-        pld.bindGroupLayoutCount = 3;
+        // uses for it, and the SAME bind group object -- see ocean_gpu.h's constructor comment for why),
+        // group 3 = the planar reflection (ocean_gpu.h's OceanReflection) -- exclusively the ocean's own,
+        // no other pipeline declares a group 3 at all, so nothing else needs it left any particular way.
+        WGPUBindGroupLayout layouts[4] = {frame_layout, ocean_layout.get(), env_layout, reflect_layout.get()};
+        pld.bindGroupLayoutCount = 4;
         pld.bindGroupLayouts = layouts;
         pld.label = sv("adacpp.ocean_pipeline_layout");
         pipeline_layout.reset(wgpuDeviceCreatePipelineLayout(device, &pld));
@@ -671,11 +745,17 @@ void Ocean::simulate(WGPUCommandEncoder enc, double time, const std::array<float
 }
 
 void Ocean::draw(WGPURenderPassEncoder pass, WGPUBindGroup frame_bind, WGPUBindGroup env_bind,
-                 WGPUTextureFormat color_format, WGPUTextureFormat depth_format, uint32_t sample_count) {
+                 WGPUTextureFormat color_format, WGPUTextureFormat depth_format, uint32_t sample_count,
+                 const OceanReflection &reflection) {
     auto &im = *impl_;
     if (!enabled() || !im.sim_built)
         return;
     im.ensure_pipeline(tier_for(im.desc.quality), color_format, depth_format, sample_count);
+    const bool on = im.desc.reflections && reflection.color_view != nullptr;
+    wgpuQueueWriteBuffer(im.queue, im.reflect_uniform.get(), 0, reflection.view_proj.data(), 64);
+    WGPUTextureView want = on ? reflection.color_view : im.reflect_dummy_view.get();
+    if (want != im.reflect_bound_view)
+        im.rebuild_reflect_bind(want);
     wgpuRenderPassEncoderSetPipeline(pass, im.render_pipeline.get());
     wgpuRenderPassEncoderSetBindGroup(pass, 0, frame_bind, 0, nullptr);
     wgpuRenderPassEncoderSetBindGroup(pass, 1, im.ocean_bind.get(), 0, nullptr);
@@ -683,6 +763,7 @@ void Ocean::draw(WGPURenderPassEncoder pass, WGPUBindGroup frame_bind, WGPUBindG
     // the whole frame and never re-set per draw: leave it exactly as it was, or the next opaque/
     // transparent draw after the ocean finds it wrong (see ocean_gpu.h's constructor comment).
     wgpuRenderPassEncoderSetBindGroup(pass, 2, env_bind, 0, nullptr);
+    wgpuRenderPassEncoderSetBindGroup(pass, 3, im.reflect_bind.get(), 0, nullptr);
     wgpuRenderPassEncoderSetVertexBuffer(pass, 0, im.mesh.vbuf.get(), 0, wgpuBufferGetSize(im.mesh.vbuf.get()));
     wgpuRenderPassEncoderSetIndexBuffer(pass, im.mesh.ibuf.get(), WGPUIndexFormat_Uint32, 0,
                                         wgpuBufferGetSize(im.mesh.ibuf.get()));

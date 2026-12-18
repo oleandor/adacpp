@@ -383,6 +383,7 @@ OceanDesc ocean_from_json(const std::string &text) {
         d.patch_size = num(o, "patchSize", d.patch_size);
         if (o.contains("quality") && o["quality"].is_string())
             d.quality = o["quality"].get<std::string>() == "high" ? OceanQuality::High : OceanQuality::Low;
+        d.reflections = flag(o, "reflections", d.reflections);
         return sanitize_ocean(d);
     });
 }

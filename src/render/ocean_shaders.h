@@ -431,9 +431,30 @@ struct OceanU {
 @group(2) @binding(1) var env_spec: texture_2d<f32>;
 @group(2) @binding(2) var env_irr: texture_2d<f32>;
 
+// A planar reflection of the opaque scene (ocean_gpu.h's OceanReflection; group 3, exclusively the
+// ocean's own -- no other pipeline declares it, see Ocean::draw's doc comment). `reflVP` is the mirrored
+// camera's view_proj, the SAME convention as Frame.view_proj; `reflect_tex` is always bound to something
+// valid (the real reflection, or a 1x1 alpha-0 dummy while it is off) so reflect_uv's own alpha IS the
+// reflection's silhouette: 0 outside it falls back to the sky/IBL term below with no separate flag.
+struct ReflectU { view_proj: mat4x4<f32> };
+@group(3) @binding(0) var<uniform> RF: ReflectU;
+@group(3) @binding(1) var reflect_tex: texture_2d<f32>;
+@group(3) @binding(2) var reflect_samp: sampler;
+
 fn env_uv(d: vec3<f32>) -> vec2<f32> {
   let e = normalize(vec3<f32>(dot(F.env_rot[0].xyz, d), dot(F.env_rot[1].xyz, d), dot(F.env_rot[2].xyz, d)));
   return vec2<f32>(atan2(e.x, -e.z) / (2.0 * PI) + 0.5, acos(clamp(e.y, -1.0, 1.0)) / PI);
+}
+
+// `world`'s screen-space UV in the mirrored camera's reflection target: standard clip -> NDC -> UV, with
+// the Y flip every renderer needs between NDC (+Y up) and texture space (+V down). `nrm.xy`, scaled down,
+// perturbs it for the wave-rippled look -- the same surface normal the shading below already computed, so
+// this costs one more matrix-vector multiply and a couple of lines, not a second pass of its own.
+fn reflect_uv(world: vec3<f32>, nrm: vec3<f32>) -> vec2<f32> {
+  let clip = RF.view_proj * vec4<f32>(world, 1.0);
+  let ndc = clip.xy / max(clip.w, 1e-5);
+  let uv = ndc * vec2<f32>(0.5, -0.5) + vec2<f32>(0.5, 0.5);
+  return clamp(uv + nrm.xy * 0.03, vec2<f32>(0.0015), vec2<f32>(0.9985));
 }
 
 struct VSOut {
@@ -519,7 +540,13 @@ fn foamPattern(xy: vec2<f32>, t: f32) -> f32 {
   var R = reflect(-V, nrm);
   R.z = max(R.z, 0.02);
   R = normalize(R);
-  let refl = textureSampleLevel(env_spec, env_samp, env_uv(R), 0.0).rgb;
+  let skyRefl = textureSampleLevel(env_spec, env_samp, env_uv(R), 0.0).rgb;
+  // The planar reflection where it has one (its own alpha is the silhouette -- see reflect_uv's comment
+  // and Ocean::draw's), the sky/IBL term everywhere else (open water, or reflections off/not ready, where
+  // the bound texture is the 1x1 alpha-0 dummy and this mix is a no-op).
+  let world = in.rel + F.cam_pos.xyz;
+  let sceneRefl = textureSampleLevel(reflect_tex, reflect_samp, reflect_uv(world, nrm), 0.0);
+  let refl = mix(skyRefl, sceneRefl.rgb, sceneRefl.a);
   let Fr = fresnelWater(max(dot(nrm, V), 0.0));
 
   var body = U.water.rgb * (skyN * 1.6 + sunE * max(Ld.z, 0.0) * 0.8);

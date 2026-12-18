@@ -13,6 +13,21 @@
 
 namespace adacpp::render::detail {
 
+// A planar reflection of the opaque scene, already rendered by Renderer::Impl's own reflection pass (a
+// mirrored camera, a reduced-resolution offscreen target, the SAME opaque pipelines the main pass uses --
+// see renderer.cpp's encode_reflection_pass) into `color_view`; nullptr when it is off (OceanDesc::
+// reflections, or OceanQuality::Low) or not built yet, in which case Ocean::draw falls back to its sky/IBL
+// reflection alone. `view_proj` is the mirrored camera's view-projection, the SAME convention as
+// Renderer::Impl::webgpu_view_proj() -- used to re-project each water fragment's world position into
+// `color_view`'s screen space (perturbed by the wave normal for the rippled look). The reflection pass
+// clears to alpha 0 and draws opaque geometry at alpha 1 (its existing opaque pipelines' own, unchanged,
+// output): that alpha IS the reflection's silhouette, read back in the shader to blend towards the sky/IBL
+// reflection outside it, with no separate depth read needed.
+struct OceanReflection {
+    WGPUTextureView color_view = nullptr;
+    std::array<float, 16> view_proj{};
+};
+
 class Ocean {
 public:
     // `frame_layout` (group 0, the Frame uniform) and `env_layout` (the renderer's group 2, Environment::
@@ -37,10 +52,14 @@ public:
     // before the pass that draws the surface, once `cam_pos` (the frame's camera position) is known.
     void simulate(WGPUCommandEncoder enc, double time, const std::array<float, 3> &cam_pos);
 
-    // Draws the surface into the pass already open, leaving bind groups 0 (frame) and 1 (environment) as
-    // the caller had them (both are re-set defensively before the draw) and its own group 2 set after.
+    // Draws the surface into the pass already open: sets bind groups 0 (frame, `frame_bind`), 1 (the
+    // ocean's own data), 2 (environment, `env_bind` -- the SAME slot and bind group object the main
+    // pipeline uses at group 2, set once for the whole frame and never re-set per draw, so this leaves it
+    // exactly as it found it) and 3 (`reflection`, exclusively the ocean's own: no other pipeline declares
+    // group 3, so nothing else needs it left any particular way).
     void draw(WGPURenderPassEncoder pass, WGPUBindGroup frame_bind, WGPUBindGroup env_bind,
-              WGPUTextureFormat color_format, WGPUTextureFormat depth_format, uint32_t sample_count);
+              WGPUTextureFormat color_format, WGPUTextureFormat depth_format, uint32_t sample_count,
+              const OceanReflection &reflection = {});
 
     // The sky as the background, for a perspective camera: a fullscreen pass drawn first in the pass
     // (before the opaque model), replacing the flat background colour with a per-pixel view-ray sample of

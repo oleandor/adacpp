@@ -95,6 +95,11 @@ struct OceanDesc {
     // World-space side length of the simulated tile (metres); it repeats (FFT spectra are periodic), so this
     // is how far apart the repeat is seen, not a hard limit on the drawn surface.
     float patch_size = 400.0f;
+    // A planar reflection of the opaque scene in the water (a reduced-resolution mirrored render, sampled
+    // in the surface shader with wave-normal distortion, blended by Fresnel with the sky/IBL reflection
+    // outside its silhouette): on by default, off at OceanQuality::Low regardless of this flag (see
+    // ocean_gpu.cpp's reflection_scale_for), so turning it off here only matters at High.
+    bool reflections = true;
 };
 
 // Clamps every field of an OceanDesc to the range the simulation and shading are valid and stable over

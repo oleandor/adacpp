@@ -1064,6 +1064,10 @@ struct Renderer::Impl {
         bool seg_dirty = true;
         bool has_emissive = false;
         uint32_t id = 0, gpu_index = 0, seg_base = 0, vis_base = 0, vis_draw_base = 0, vis_count = 0;
+        // The ocean's planar reflection pass's own compacted visible-cluster range (encode_reflection_pass):
+        // parallel to vis_draw_base/vis_count above, never touched by the main camera's own cull(), so the
+        // reflection's mirrored-camera cull never clobbers what the main pass is about to draw with.
+        uint32_t refl_vis_draw_base = 0, refl_vis_count = 0;
     };
 
     struct Texture {
@@ -1135,6 +1139,19 @@ struct Renderer::Impl {
     TextureViewRef msaa_view, depth_view;
     TextureViewRef depth_only_view; // the depth aspect alone, for the occlusion pyramid
     uint32_t target_w = 0, target_h = 0;
+
+    // The ocean's planar reflection pass (encode_reflection_pass): its own MSAA colour+depth, resolved
+    // colour (what Ocean::draw samples), Frame uniform/bind group and compacted-visible-cluster buffer --
+    // all parallel to the main scene's own above, never shared, so the reflection's mirrored camera never
+    // disturbs what the main pass is about to draw with. Sized at target_w/h scaled down (reflection_scale,
+    // 0 = off), lazily (re)built in ensure_reflection_targets().
+    TextureRef reflect_msaa_tex, reflect_depth_tex, reflect_resolve_tex;
+    TextureViewRef reflect_msaa_view, reflect_depth_view, reflect_resolve_view;
+    uint32_t reflect_w = 0, reflect_h = 0;
+    BufferRef reflect_frame_buf, visible_buf_reflect;
+    size_t visible_cap_reflect = 0;
+    BindGroupRef frame_bind_reflect;
+    std::vector<uint32_t> visible_reflect;
 
     std::vector<std::unique_ptr<Geometry>> geometries;
     std::vector<std::unique_ptr<Instance>> instances;
@@ -1226,6 +1243,8 @@ struct Renderer::Impl {
             make_buffer(kRampSlots * kRampBytes, WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst, "adacpp.ramps");
         dummy = make_buffer(16, WGPUBufferUsage_Storage, "adacpp.dummy");
         frame_buf = make_buffer(kFrameBytes, WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst, "adacpp.frame");
+        reflect_frame_buf =
+            make_buffer(kFrameBytes, WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst, "adacpp.frame_reflect");
     }
     ~Impl() {
         *alive = false;
@@ -1751,6 +1770,35 @@ struct Renderer::Impl {
         cull_binds_dirty = true;
     }
 
+    // The reflection pass's own targets, sized `w` x `h` (already scaled down from target_w/h by the
+    // caller -- see reflection_scale_for). A no-op when unchanged, the same debounce as ensure_targets().
+    void ensure_reflection_targets(uint32_t w, uint32_t h) {
+        if (w == reflect_w && h == reflect_h && reflect_resolve_tex)
+            return;
+        reflect_w = w;
+        reflect_h = h;
+        WGPUTextureDescriptor d = WGPU_TEXTURE_DESCRIPTOR_INIT;
+        d.size = {w, h, 1};
+        d.sampleCount = kSampleCount;
+        d.usage = WGPUTextureUsage_RenderAttachment;
+        d.label = sv("adacpp.reflect_msaa");
+        d.format = scene_format();
+        reflect_msaa_tex.reset(wgpuDeviceCreateTexture(device, &d));
+        reflect_msaa_view.reset(wgpuTextureCreateView(reflect_msaa_tex.get(), nullptr));
+        d.label = sv("adacpp.reflect_depth");
+        d.format = depth_format;
+        reflect_depth_tex.reset(wgpuDeviceCreateTexture(device, &d));
+        reflect_depth_view.reset(wgpuTextureCreateView(reflect_depth_tex.get(), nullptr));
+        // The resolved (single-sample) colour: what Ocean::draw's fragment shader samples. Its alpha is
+        // the reflection's own silhouette (see ocean_shaders.h's reflect_uv and Ocean::draw's comment).
+        d.sampleCount = 1;
+        d.usage = WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_TextureBinding;
+        d.label = sv("adacpp.reflect_resolve");
+        d.format = scene_format();
+        reflect_resolve_tex.reset(wgpuDeviceCreateTexture(device, &d));
+        reflect_resolve_view.reset(wgpuTextureCreateView(reflect_resolve_tex.get(), nullptr));
+    }
+
     bool grow_buffer(BufferRef &buf, size_t &cap, size_t need, WGPUBufferUsage usage, const char *label) {
         if (need <= cap && buf)
             return false;
@@ -2100,8 +2148,14 @@ struct Renderer::Impl {
         segstate_dirty = false;
     }
 
-    // Cull one triangle instance's clusters contiguously into `visible` starting at `vis_cursor`.
-    void cull(Instance &inst, const Mat4 &view_proj, const float cam_world[3], uint32_t &vis_cursor, RenderStats &st) {
+    // Cull one triangle instance's clusters contiguously into `visible_out` starting at `vis_cursor`, its
+    // compacted range left in `out_draw_base`/`out_count`. The main camera's own per-frame call passes
+    // `visible`/`inst.vis_draw_base`/`inst.vis_count` (its own storage, as before this took them as
+    // parameters); the reflection pass's mirrored-camera call (encode_reflection_pass) passes its own
+    // parallel storage (visible_reflect/inst.refl_vis_draw_base/inst.refl_vis_count) so the two never
+    // clobber each other even though they run in the same frame.
+    void cull(Instance &inst, const Mat4 &view_proj, const float cam_world[3], uint32_t &vis_cursor, RenderStats &st,
+              std::vector<uint32_t> &visible_out, uint32_t &out_draw_base, uint32_t &out_count) {
         const Geometry &g = geometry(inst.geometry);
         const Mat4 &model = inst.desc.model;
         const Mat4 mvp = mul(view_proj, model);
@@ -2116,7 +2170,7 @@ struct Renderer::Impl {
             for (const auto &p : planes) {
                 float d = p[0] * g.sphere[0] + p[1] * g.sphere[1] + p[2] * g.sphere[2] + p[3];
                 if (d < -r) {
-                    inst.vis_count = 0;
+                    out_count = 0;
                     return;
                 }
                 if (d < r)
@@ -2150,8 +2204,8 @@ struct Renderer::Impl {
             inst.cluster_hidden_dirty = false;
         }
         const uint8_t *cl_hidden = inst.any_seg_hidden ? inst.cluster_hidden.data() : nullptr;
-        inst.vis_draw_base = vis_cursor;
-        uint32_t *out = visible.data() + size_t(vis_cursor) * 2;
+        out_draw_base = vis_cursor;
+        uint32_t *out = visible_out.data() + size_t(vis_cursor) * 2;
         uint32_t n = 0;
         for (uint32_t c = 0; c < g.clusters.size(); ++c) {
             if (cl_hidden && cl_hidden[c])
@@ -2180,7 +2234,7 @@ struct Renderer::Impl {
             ++n;
             st.triangles_drawn += cl.triangles;
         }
-        inst.vis_count = n;
+        out_count = n;
         vis_cursor += n;
         st.clusters_drawn += n;
     }
@@ -2361,7 +2415,7 @@ struct Renderer::Impl {
             Instance *inst = order[i];
             inst->vis_count = 0;
             if (!(inst->desc.flags & (kHidden | kNoPick)))
-                cull(*inst, view_proj, cam, vis_cursor, scratch);
+                cull(*inst, view_proj, cam, vis_cursor, scratch, visible, inst->vis_draw_base, inst->vis_count);
         }
         // Upload only the clusters actually intersecting the 1x1 pick frustum.
         if (vis_cursor > 0)
@@ -2556,6 +2610,122 @@ struct Renderer::Impl {
         return pass;
     }
 
+    // The ocean's planar reflection pass's own render pass: always clears and resolves (it is drawn once,
+    // fresh, before the main pass each frame), into reflect_msaa_view/reflect_depth_view, resolving colour
+    // into reflect_resolve_view -- alpha 0, so wherever nothing is drawn, Ocean::draw's shader falls back
+    // to its sky/IBL reflection (see ocean_shaders.h's reflect_uv comment). Group 2 (environment) is set
+    // once here, same as begin_pass(), since the opaque pipelines this pass reuses read it too.
+    WGPURenderPassEncoder begin_reflection_pass(WGPUCommandEncoder enc) {
+        WGPURenderPassColorAttachment ca = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
+        ca.view = reflect_msaa_view.get();
+        ca.resolveTarget = reflect_resolve_view.get();
+        ca.loadOp = WGPULoadOp_Clear;
+        ca.storeOp = WGPUStoreOp_Discard;
+        const auto cv = clear_value();
+        ca.clearValue = {cv[0], cv[1], cv[2], 0.0};
+        WGPURenderPassDepthStencilAttachment da = WGPU_RENDER_PASS_DEPTH_STENCIL_ATTACHMENT_INIT;
+        da.view = reflect_depth_view.get();
+        da.depthLoadOp = WGPULoadOp_Clear;
+        da.depthStoreOp = WGPUStoreOp_Discard;
+        da.depthClearValue = kDepthClear;
+        if (has_stencil()) {
+            da.stencilLoadOp = WGPULoadOp_Clear;
+            da.stencilStoreOp = WGPUStoreOp_Discard;
+            da.stencilClearValue = 0;
+        }
+        WGPURenderPassDescriptor rp = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
+        rp.label = sv("adacpp.ocean_reflection");
+        rp.colorAttachmentCount = 1;
+        rp.colorAttachments = &ca;
+        rp.depthStencilAttachment = &da;
+        WGPURenderPassEncoder pass = wgpuCommandEncoderBeginRenderPass(enc, &rp);
+        wgpuRenderPassEncoderSetBindGroup(pass, 2, environment->bind(), 0, nullptr);
+        return pass;
+    }
+
+    // How much smaller than the main target the reflection is drawn at (0 = off): the quality tiers the
+    // work package asks for (low: off; high: half resolution), further gated by OceanDesc::reflections.
+    static float reflection_scale_for(const OceanDesc &d) {
+        if (!d.reflections || d.quality != OceanQuality::High)
+            return 0.0f;
+        return 0.5f;
+    }
+
+    // Renders the opaque scene mirrored about the still-water plane (z = level_z) into a reduced-
+    // resolution offscreen target, for Ocean::draw to sample as a planar reflection: the SAME opaque
+    // pipelines the main pass uses (MainPipe::TriDouble*, forced regardless of an instance's own cull
+    // flag -- see Drawer::opaque_tris_reflected's comment), a clip plane at the water level (the renderer's
+    // existing section-plane mechanism, see renderer.h's set_clip_planes) so submerged geometry does not
+    // reflect, and this pass's OWN cull + compacted-visible-cluster pass (never the main camera's -- see
+    // Instance::refl_vis_draw_base's comment), so it works the same way whichever of encode_cpu_culled /
+    // encode_gpu_culled the main camera's own pass takes this frame. Returns `{}` (OceanReflection's own
+    // "off" value) when the ocean is off, OceanDesc::reflections is off, the quality tier has no
+    // reflection, or there is nothing to reflect (no opaque triangle instances at all).
+    detail::OceanReflection encode_reflection_pass(WGPUCommandEncoder enc) {
+        if (!ocean_sys->enabled() || tri_inst_count == 0)
+            return {};
+        const float scale = reflection_scale_for(ocean_sys->desc());
+        if (!(scale > 0.0f))
+            return {};
+        const uint32_t rw = std::max(1u, uint32_t(float(target_w) * scale));
+        const uint32_t rh = std::max(1u, uint32_t(float(target_h) * scale));
+        ensure_reflection_targets(rw, rh);
+
+        const float level_z = ocean_sys->desc().level_z;
+        Mat4 mirror{}; // reflects a world point about the plane z = level_z (its own inverse).
+        mirror[0] = 1.0f;
+        mirror[5] = 1.0f;
+        mirror[10] = -1.0f;
+        mirror[14] = 2.0f * level_z;
+        mirror[15] = 1.0f;
+        const Mat4 reflect_view = mul(view, mirror);
+        const Mat4 reflect_vp = mul(webgpu_proj(), reflect_view);
+
+        // write_frame() reads `view` (for cam_pos / fwd) and `clip_planes` as members, not parameters:
+        // borrow them for one call, under the mirrored camera and with an extra plane keeping only
+        // z >= level_z (dot((0,0,1), p) - level_z >= 0), then put them straight back -- the main pass
+        // right after this must see the real camera and the user's own section planes alone.
+        const Mat4 saved_view = view;
+        const size_t base_clip = clip_planes.size();
+        if (base_clip / 4 < kMaxClipPlanes)
+            clip_planes.insert(clip_planes.end(), {0.0f, 0.0f, 1.0f, -level_z});
+        view = reflect_view;
+        float reflect_cam[3];
+        write_frame(reflect_frame_buf.get(), reflect_vp, reflect_cam);
+        view = saved_view;
+        clip_planes.resize(base_clip);
+
+        // This pass's own cull, into its own parallel storage (never the main camera's -- see cull()'s own
+        // comment): opaque triangle instances only (no lines/points/transparent/onTop/caps -- see
+        // Drawer::opaque_tris_reflected and the work package's "the opaque scene").
+        if (visible_reflect.size() < visible.size())
+            visible_reflect.resize(visible.size());
+        const bool rebind = grow_buffer(visible_buf_reflect, visible_cap_reflect, visible_reflect.size() * 4,
+                                        WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst, "adacpp.visible_reflect");
+        if (rebind || !frame_bind_reflect)
+            frame_bind_reflect = make_frame_bind(reflect_frame_buf.get(), visible_buf_reflect.get(), "adacpp.frame_reflect");
+        RenderStats dummy_st{};
+        uint32_t vis_cursor = 0;
+        for (uint32_t i = 0; i < tri_inst_count; ++i) {
+            Instance *inst = order[i];
+            inst->refl_vis_count = 0;
+            if (inst->desc.flags & (kHidden | kTransparent | kOnTop))
+                continue;
+            cull(*inst, reflect_vp, reflect_cam, vis_cursor, dummy_st, visible_reflect, inst->refl_vis_draw_base,
+                 inst->refl_vis_count);
+        }
+        if (vis_cursor > 0)
+            wgpuQueueWriteBuffer(queue, visible_buf_reflect.get(), 0, visible_reflect.data(), size_t(vis_cursor) * 8);
+
+        WGPURenderPassEncoder pass = begin_reflection_pass(enc);
+        wgpuRenderPassEncoderSetBindGroup(pass, 0, frame_bind_reflect.get(), 0, nullptr);
+        Drawer d{*this, pass, dummy_st};
+        d.opaque_tris_reflected();
+        end_pass(pass);
+
+        return detail::OceanReflection{reflect_resolve_view.get(), reflect_vp};
+    }
+
     // Draws triangle instances (opaque or transparent) and/or line / point instances into `pass`.
     // `args`: the GPU-culled indirect args, else the CPU visible counts.
     struct Drawer {
@@ -2632,6 +2802,31 @@ struct Renderer::Impl {
                 if (args ? !(*in_view)[inst->gpu_index] : inst->vis_count == 0)
                     continue;
                 tri(inst, g, args);
+            }
+        }
+        // The opaque triangles, mirrored into the ocean's planar reflection target (encode_reflection_pass):
+        // `r.opaque_tri_order` again, but this pass's OWN compacted visible range (refl_vis_draw_base/
+        // refl_vis_count, never the main camera's vis_draw_base/vis_count) and always the double-sided
+        // variant of an instance's pipe, whatever its own kDoubleSided flag -- the mirror flips winding, so
+        // single-sided back-face culling would cull the wrong side; double-sided is the cheap fix the work
+        // package asks for (reuse the existing pipeline, do not duplicate the shader for a flipped
+        // frontFace). A documented simplification, not a bug: a single-sided surface may show its (otherwise
+        // invisible) back face in the reflection, and a double-sided material's own front/back-tinted
+        // shading (if it has any) may come out flipped there too -- both lost in the wave distortion and the
+        // reduced resolution already.
+        void opaque_tris_reflected() {
+            for (Instance *inst : r.opaque_tri_order) {
+                if (inst->refl_vis_count == 0)
+                    continue;
+                const Geometry &g = r.geometry(inst->geometry);
+                use_geom(g);
+                const uint32_t flags = inst->desc.flags;
+                const bool front = flags & kDepthOffset;
+                const bool back = !front && (flags & kDepthBack);
+                use(front ? MainPipe::TriDoubleFront : back ? MainPipe::TriDoubleBack : MainPipe::TriDouble);
+                wgpuRenderPassEncoderDraw(pass, inst->refl_vis_count * kClusterMaxTriangles * 3, 1,
+                                          inst->refl_vis_draw_base * kClusterMaxTriangles * 3, 0);
+                st.draw_calls++;
             }
         }
         // One line / point instance.
@@ -2980,7 +3175,7 @@ struct Renderer::Impl {
             const Geometry &g = geometry(inst->geometry);
             const bool top = (inst->desc.flags & (kHidden | kOnTop)) == kOnTop;
             if (top || cap_source(*inst, g))
-                cull(*inst, view_proj, cam, vis_cursor, scratch);
+                cull(*inst, view_proj, cam, vis_cursor, scratch, visible, inst->vis_draw_base, inst->vis_count);
         }
         if (vis_cursor > 0)
             wgpuQueueWriteBuffer(queue, visible_buf.get(), 0, visible.data(), size_t(vis_cursor) * 8);
@@ -3042,10 +3237,11 @@ struct Renderer::Impl {
         WGPUCommandEncoderDescriptor ed = WGPU_COMMAND_ENCODER_DESCRIPTOR_INIT;
         WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(device, &ed);
         ocean_sys->simulate(enc, time, {cam[0], cam[1], cam[2]});
+        const detail::OceanReflection reflection = encode_reflection_pass(enc);
         if (cull_occlusion && item_count > 0 && scene_triangles >= kOcclusionMinTriangles)
-            encode_gpu_culled(enc, scene_target, view_proj, cam, st);
+            encode_gpu_culled(enc, scene_target, view_proj, cam, st, reflection);
         else
-            encode_cpu_culled(enc, scene_target, view_proj, cam, st);
+            encode_cpu_culled(enc, scene_target, view_proj, cam, st, reflection);
         if (hdr())
             post_chain->encode(enc, target, post);
         submit(enc);
@@ -3075,14 +3271,14 @@ struct Renderer::Impl {
     }
 
     void encode_cpu_culled(WGPUCommandEncoder enc, WGPUTextureView target, const Mat4 &view_proj, const float cam[3],
-                           RenderStats &st) {
+                           RenderStats &st, const detail::OceanReflection &reflection) {
         auto t0 = std::chrono::steady_clock::now();
         uint32_t vis_cursor = 0;
         for (uint32_t i = 0; i < tri_inst_count; ++i) {
             Instance *inst = order[i];
             inst->vis_count = 0;
             if (!(inst->desc.flags & kHidden))
-                cull(*inst, view_proj, cam, vis_cursor, st);
+                cull(*inst, view_proj, cam, vis_cursor, st, visible, inst->vis_draw_base, inst->vis_count);
         }
         if (vis_cursor > 0)
             wgpuQueueWriteBuffer(queue, visible_buf.get(), 0, visible.data(), size_t(vis_cursor) * 8);
@@ -3113,9 +3309,11 @@ struct Renderer::Impl {
         draw_caps(d, view_proj);
         wgpuRenderPassEncoderSetBindGroup(pass, 0, frame_bind.get(), 0, nullptr);
         if (ocean_sys->enabled()) {
-            ocean_sys->draw(pass, frame_bind.get(), environment->bind(), scene_format(), depth_format, kSampleCount);
-            // It just changed bind groups 1 / 2 behind the Drawer's back: make it rebind (as draw_quads() /
-            // draw_particles() already do below) instead of trusting its "nothing changed" cache.
+            ocean_sys->draw(pass, frame_bind.get(), environment->bind(), scene_format(), depth_format, kSampleCount,
+                            reflection);
+            // It just changed bind groups 1 / 2 / 3 behind the Drawer's back: make it rebind (as
+            // draw_quads() / draw_particles() already do below) instead of trusting its "nothing changed"
+            // cache (the Drawer never reads group 3 itself; only the ocean's own pipeline layout does).
             d.bound = nullptr;
             d.bound_geom = nullptr;
         }
@@ -3135,7 +3333,7 @@ struct Renderer::Impl {
     // Two-pass occlusion culling, see kCullWGSL. All on the GPU; the CPU only drops whole instances outside
     // the frustum so their (empty) indirect draws are not encoded.
     void encode_gpu_culled(WGPUCommandEncoder enc, WGPUTextureView target, const Mat4 &view_proj, const float cam[3],
-                           RenderStats &st) {
+                           RenderStats &st, const detail::OceanReflection &reflection) {
         auto t0 = std::chrono::steady_clock::now();
         st.gpu_culled = true;
         ensure_gpu_cull_data();
@@ -3213,7 +3411,7 @@ struct Renderer::Impl {
         wgpuRenderPassEncoderSetBindGroup(pass, 0, frame_bind_late.get(), 0, nullptr);
         if (ocean_sys->enabled()) {
             ocean_sys->draw(pass, frame_bind_late.get(), environment->bind(), scene_format(), depth_format,
-                            kSampleCount);
+                            kSampleCount, reflection);
             late.bound = nullptr;
             late.bound_geom = nullptr;
         }
