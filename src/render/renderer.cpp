@@ -3587,13 +3587,14 @@ void Renderer::reset_environment_map() {
     impl_->env_touched_by_host = true;
 }
 
-// While the ocean is on and the host has not touched the environment / background itself (see
+// While the ocean is on and the host has not touched the environment itself (see
 // env_touched_by_host), it supplies the environment's image (a procedural sky: fx::ocean_sky_environment)
 // and a representative background colour sampled from it, and switches the environment on so the ocean
 // (and the model's own surfaces) pick up its IBL; turning the ocean off, under the same condition, puts
 // the environment and background back to the renderer's own defaults. Once the host calls set_environment,
-// set_environment_map, set_environment_hdr, reset_environment_map or set_background, this stops: from then
-// on the ocean draws against whatever the host has set, untouched.
+// set_environment_map, set_environment_hdr or reset_environment_map, this stops: from then on the ocean
+// draws against whatever the host has set, untouched. set_background() alone does NOT count as touching
+// the environment -- hosts call it routinely just to mirror a scene's own background colour.
 void Renderer::set_ocean(const OceanDesc &desc) {
     const OceanDesc sanitized = sanitize_ocean(desc);
     const bool was_enabled = impl_->ocean_sys->enabled();
@@ -3605,12 +3606,10 @@ void Renderer::set_ocean(const OceanDesc &desc) {
         impl_->environment->set_image(fx::ocean_sky_environment());
         const auto horizon = fx::ocean_horizon_color();
         set_background(horizon[0], horizon[1], horizon[2], 1.0f);
-        impl_->env_touched_by_host = false; // set_background() above marks it touched; this is still ours
     } else if (!sanitized.enabled && was_enabled) {
         impl_->env.enabled = false;
         impl_->environment->set_image(fx::EnvImage{});
         set_background(0.2235f, 0.2235f, 0.2235f, 1.0f); // #393939, the viewer's own default
-        impl_->env_touched_by_host = false;
     }
 }
 
@@ -3715,7 +3714,11 @@ void Renderer::set_background(float r, float g, float b, float a) {
     impl_->clear[1] = g;
     impl_->clear[2] = b;
     impl_->clear[3] = a;
-    impl_->env_touched_by_host = true;
+    // Deliberately does NOT set env_touched_by_host: hosts (e.g. the hybrid viewport's SceneSync)
+    // call this routinely just to mirror a scene's own background colour, not to opt out of
+    // set_ocean()'s auto-sky/auto-environment wiring. Only set_environment/set_environment_map/
+    // set_environment_hdr/reset_environment_map count as the host deliberately taking over the
+    // environment.
 }
 
 void Renderer::set_clip_planes(const float *planes, size_t count) {

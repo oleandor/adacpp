@@ -126,6 +126,26 @@ void test_quality_tiers(NativeDevice &dev) {
     }
 }
 
+// Regression for a bug where turning the ocean on in a host that had already called set_background
+// (as every host does routinely, just to mirror its own scene's background colour, e.g. the viewer's
+// SceneSync on frame 1) never got its auto sky/environment wiring: set_background used to mark
+// env_touched_by_host, so set_ocean's guard treated that routine call as the host having deliberately
+// taken over the environment, and silently left it disabled -- the ocean still drew (with its own
+// water colour) but fully unlit, which is easy to miss visually against a dark background.
+void test_ocean_enables_environment_after_routine_set_background(NativeDevice &dev) {
+    Stage s(dev, 50.0f); // the constructor already calls set_background, like a real host does
+    CHECK(!s.r.environment().enabled);
+    OceanDesc ocean;
+    ocean.enabled = true;
+    s.r.set_ocean(ocean);
+    CHECK(s.r.environment().enabled); // set_ocean's own auto-wiring must still have kicked in
+    s.draw();                         // and must not crash with that environment now in play
+
+    ocean.enabled = false;
+    s.r.set_ocean(ocean);
+    CHECK(!s.r.environment().enabled); // turning it off restores the no-environment default
+}
+
 // Renderer::set_ocean sanitizes bad input instead of crashing or hanging the simulation.
 void test_bad_input_does_not_crash(NativeDevice &dev) {
     Stage s(dev, 50.0f);
@@ -154,6 +174,7 @@ int main() {
     std::printf("adapter: %s (%s)\n", dev->info().device.c_str(), dev->info().backend.c_str());
     test_ocean_draws_and_animates(*dev);
     test_quality_tiers(*dev);
+    test_ocean_enables_environment_after_routine_set_background(*dev);
     test_bad_input_does_not_crash(*dev);
     std::printf("%d checks, %d failed\n", checks, failures);
     return failures ? 1 : 0;
