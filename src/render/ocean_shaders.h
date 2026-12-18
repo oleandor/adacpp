@@ -406,14 +406,6 @@ struct Frame {
 @group(0) @binding(0) var<uniform> F: Frame;
 const PI: f32 = 3.14159265358979;
 
-// Image-based lighting (effects_gpu.h's Environment, shared with the main pipeline's group 2): sampler,
-// prefiltered radiance, irradiance. binding(3) (the split-sum BRDF table) is part of the same layout but
-// not declared here -- the ocean's water shading uses plain Schlick Fresnel terms instead, not the split-
-// sum metal/dielectric BRDF the model's surfaces do.
-@group(1) @binding(0) var env_samp: sampler;
-@group(1) @binding(1) var env_spec: texture_2d<f32>;
-@group(1) @binding(2) var env_irr: texture_2d<f32>;
-
 struct OceanU {
   center:    vec4<f32>,  // camera-snapped grid centre.xy, level_z, time
   windDir:   vec4<f32>,  // wind direction (unit, world xy), swell direction (unit, world xy)
@@ -423,12 +415,21 @@ struct OceanU {
   misc:      vec4<f32>,  // cascades, radius, unresolved roughness, foam_gain
   sun:       vec4<f32>,  // fx::ocean_sun_direction(), world xyz (unit), w unused
 };
-@group(2) @binding(0) var<uniform> U: OceanU;
-@group(2) @binding(1) var dispTex: texture_2d_array<f32>;
-@group(2) @binding(2) var derivTex: texture_2d_array<f32>;
-@group(2) @binding(3) var momTex: texture_2d_array<f32>;
-@group(2) @binding(4) var foamTex: texture_2d<f32>;
-@group(2) @binding(5) var sampR: sampler;
+@group(1) @binding(0) var<uniform> U: OceanU;
+@group(1) @binding(1) var dispTex: texture_2d_array<f32>;
+@group(1) @binding(2) var derivTex: texture_2d_array<f32>;
+@group(1) @binding(3) var momTex: texture_2d_array<f32>;
+@group(1) @binding(4) var foamTex: texture_2d<f32>;
+@group(1) @binding(5) var sampR: sampler;
+
+// Image-based lighting (effects_gpu.h's Environment, shared with the main pipeline's group 2 -- the
+// SAME slot number, and the same bind group object; see ocean_gpu.h's constructor comment for why):
+// sampler, prefiltered radiance, irradiance. binding(3) (the split-sum BRDF table) is part of the same
+// layout but not declared here -- the ocean's water shading uses plain Schlick Fresnel terms instead, not
+// the split-sum metal/dielectric BRDF the model's surfaces do.
+@group(2) @binding(0) var env_samp: sampler;
+@group(2) @binding(1) var env_spec: texture_2d<f32>;
+@group(2) @binding(2) var env_irr: texture_2d<f32>;
 
 fn env_uv(d: vec3<f32>) -> vec2<f32> {
   let e = normalize(vec3<f32>(dot(F.env_rot[0].xyz, d), dot(F.env_rot[1].xyz, d), dot(F.env_rot[2].xyz, d)));
@@ -545,6 +546,68 @@ fn foamPattern(xy: vec2<f32>, t: f32) -> f32 {
   let hz = exp(-dist / 4000.0);
   col = mix(U.water.rgb, col, clamp(hz + 0.4, 0.0, 1.0));
   return vec4<f32>(col, U.water.a);
+}
+)WGSL";
+
+// The sky as the background while the ocean is on, for a PERSPECTIVE camera (new, not from web-ocean,
+// which builds its own atmosphere for this instead -- see this file's top comment): a fullscreen triangle
+// whose vertex shader hands each corner a world-space view ray (reconstructed from the camera's basis and
+// tan(fov/2), via SkyU -- see Ocean::draw_sky's comment for the derivation), interpolated correctly across
+// the triangle because every corner's clip w is the same (1.0); the fragment shader samples the same
+// image-based-lighting group the surface reads (group 1), so the background is exactly the sky the ocean
+// reflects. Drawn first, before the opaque model, with no depth write: the renderer already clears depth
+// to the far plane (reversed-Z), so it is naturally drawn over wherever nothing else is, and whatever is
+// behind the model would have won anyway. Orthographic cameras keep the flat colour (set_ocean's own
+// Renderer::set_background call) instead: an orthographic projection's rays are parallel, so the "right"
+// answer there already IS one flat colour, not a per-pixel gradient.
+inline constexpr const char *kOceanSkyBgWGSL = R"WGSL(
+struct Frame {
+    view_proj: mat4x4<f32>,
+    cam_pos: vec4<f32>,
+    light_dir: vec4<f32>,
+    params: vec4<f32>,
+    clip_info: vec4<u32>,
+    clip: array<vec4<f32>, 6>,
+    cap_color: vec4<f32>,
+    fx: vec4<f32>,
+    fx_info: vec4<u32>,
+    env_rot: array<vec4<f32>, 3>,
+};
+@group(0) @binding(0) var<uniform> F: Frame;
+const PI: f32 = 3.14159265358979;
+
+struct SkyU {
+  camRight: vec4<f32>, // world xyz * tan(fovX / 2), w unused
+  camUp:    vec4<f32>, // world xyz * tan(fovY / 2), w unused
+  camFwd:   vec4<f32>, // world xyz (unit), w unused
+};
+@group(1) @binding(0) var<uniform> S: SkyU;
+
+// The SAME slot number (2), and the same bind group object, as the main pipeline's own environment group
+// (and the ocean surface's -- see ocean_gpu.h's constructor comment for why).
+@group(2) @binding(0) var env_samp: sampler;
+@group(2) @binding(1) var env_spec: texture_2d<f32>;
+
+fn env_uv(d: vec3<f32>) -> vec2<f32> {
+  let e = normalize(vec3<f32>(dot(F.env_rot[0].xyz, d), dot(F.env_rot[1].xyz, d), dot(F.env_rot[2].xyz, d)));
+  return vec2<f32>(atan2(e.x, -e.z) / (2.0 * PI) + 0.5, acos(clamp(e.y, -1.0, 1.0)) / PI);
+}
+
+struct VO { @builtin(position) pos: vec4<f32>, @location(0) dir: vec3<f32> };
+
+@vertex fn vs(@builtin(vertex_index) i: u32) -> VO {
+  // The standard oversized fullscreen triangle: i in 0..2 -> NDC (-1,-1), (3,-1), (-1,3), which covers
+  // the [-1,1] viewport exactly once each (the extra area outside it is clipped).
+  let p = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u)) * 2.0 - 1.0;
+  var o: VO;
+  o.pos = vec4<f32>(p, 0.0, 1.0);
+  o.dir = S.camFwd.xyz + p.x * S.camRight.xyz + p.y * S.camUp.xyz;
+  return o;
+}
+
+@fragment fn fs(in: VO) -> @location(0) vec4<f32> {
+  let c = textureSampleLevel(env_spec, env_samp, env_uv(normalize(in.dir)), 0.0).rgb;
+  return vec4<f32>(c, 1.0);
 }
 )WGSL";
 

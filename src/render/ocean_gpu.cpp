@@ -199,8 +199,18 @@ struct Ocean::Impl {
     BufferRef ocean_uniform;
     BindGroupRef ocean_bind;
 
+    // The sky background (perspective only; see draw_sky's comment).
+    BindGroupLayoutRef sky_layout;
+    PipelineLayoutRef sky_pipeline_layout;
+    RenderPipelineRef sky_pipeline;
+    WGPUTextureFormat sky_built_color_format = WGPUTextureFormat_Undefined;
+    WGPUTextureFormat sky_built_depth_format = WGPUTextureFormat_Undefined;
+    uint32_t sky_built_samples = 0;
+    BufferRef sky_uniform;
+    BindGroupRef sky_bind;
+
     WGPUBindGroupLayout frame_layout; // borrowed: owned by the renderer (Renderer::Impl::cache)
-    WGPUBindGroupLayout env_layout;   // borrowed: detail::Environment
+    WGPUBindGroupLayout env_layout;   // borrowed: detail::Environment (the renderer's own group 2)
 
     Impl(WGPUDevice d, WGPUQueue q, WGPUBindGroupLayout fl, WGPUBindGroupLayout el)
         : device(d), queue(q), frame_layout(fl), env_layout(el) {
@@ -214,6 +224,7 @@ struct Ocean::Impl {
         sim_sampler.reset(wgpuDeviceCreateSampler(device, &sd));
         build_foam();
         build_ocean_layout();
+        build_sky_layout();
     }
 
     void build_foam() {
@@ -289,13 +300,100 @@ struct Ocean::Impl {
         ocean_layout.reset(wgpuDeviceCreateBindGroupLayout(device, &ld));
 
         WGPUPipelineLayoutDescriptor pld = WGPU_PIPELINE_LAYOUT_DESCRIPTOR_INIT;
-        WGPUBindGroupLayout layouts[3] = {frame_layout, env_layout, ocean_layout.get()};
+        // group 1 = the ocean's own data, group 2 = environment (the SAME slot number the main pipeline
+        // uses for it, and the SAME bind group object -- see ocean_gpu.h's constructor comment for why).
+        WGPUBindGroupLayout layouts[3] = {frame_layout, ocean_layout.get(), env_layout};
         pld.bindGroupLayoutCount = 3;
         pld.bindGroupLayouts = layouts;
         pld.label = sv("adacpp.ocean_pipeline_layout");
         pipeline_layout.reset(wgpuDeviceCreatePipelineLayout(device, &pld));
 
         ocean_uniform = make_buffer(device, 144, WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst, "adacpp.ocean_u");
+    }
+
+    void build_sky_layout() {
+        WGPUBindGroupLayoutEntry e = WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
+        e.binding = 0;
+        e.visibility = WGPUShaderStage_Vertex;
+        e.buffer.type = WGPUBufferBindingType_Uniform;
+        WGPUBindGroupLayoutDescriptor ld = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
+        ld.label = sv("adacpp.ocean_sky_layout");
+        ld.entryCount = 1;
+        ld.entries = &e;
+        sky_layout.reset(wgpuDeviceCreateBindGroupLayout(device, &ld));
+
+        WGPUPipelineLayoutDescriptor pld = WGPU_PIPELINE_LAYOUT_DESCRIPTOR_INIT;
+        WGPUBindGroupLayout layouts[3] = {frame_layout, sky_layout.get(), env_layout};
+        pld.bindGroupLayoutCount = 3;
+        pld.bindGroupLayouts = layouts;
+        pld.label = sv("adacpp.ocean_sky_pipeline_layout");
+        sky_pipeline_layout.reset(wgpuDeviceCreatePipelineLayout(device, &pld));
+
+        sky_uniform = make_buffer(device, 48, WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst, "adacpp.ocean_sky_u");
+        sky_bind = make_bind(device, sky_layout.get(), {buffer_entry(0, sky_uniform.get())}, "adacpp.ocean_sky_bind");
+    }
+
+    void ensure_sky_pipeline(WGPUTextureFormat color_format, WGPUTextureFormat depth_format, uint32_t samples) {
+        if (sky_pipeline && sky_built_color_format == color_format && sky_built_depth_format == depth_format &&
+            sky_built_samples == samples)
+            return;
+        ShaderModuleRef shader = make_shader(device, kOceanSkyBgWGSL, "adacpp.ocean_sky");
+
+        WGPUColorTargetState ct = WGPU_COLOR_TARGET_STATE_INIT;
+        ct.format = color_format;
+        ct.writeMask = WGPUColorWriteMask_All;
+
+        WGPUFragmentState fs = WGPU_FRAGMENT_STATE_INIT;
+        fs.module = shader.get();
+        fs.entryPoint = sv("fs");
+        fs.targetCount = 1;
+        fs.targets = &ct;
+
+        // No depth write, always passes: drawn first, over the whole screen, naturally overdrawn by the
+        // opaque model (and everything after it) wherever there is one. A depth-stencil state is still
+        // required to match the pass's attachment (the main depth/stencil target), even though nothing
+        // here reads or writes it beyond the compare that always lets it through.
+        WGPUDepthStencilState ds = WGPU_DEPTH_STENCIL_STATE_INIT;
+        ds.format = depth_format;
+        ds.depthWriteEnabled = WGPUOptionalBool_False;
+        ds.depthCompare = WGPUCompareFunction_Always;
+        ds.stencilFront.compare = WGPUCompareFunction_Always;
+        ds.stencilBack.compare = WGPUCompareFunction_Always;
+
+        WGPURenderPipelineDescriptor pd = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;
+        pd.label = sv("adacpp.ocean_sky_pipeline");
+        pd.layout = sky_pipeline_layout.get();
+        pd.vertex.module = shader.get();
+        pd.vertex.entryPoint = sv("vs");
+        pd.primitive.topology = WGPUPrimitiveTopology_TriangleList;
+        pd.primitive.cullMode = WGPUCullMode_None;
+        pd.depthStencil = &ds;
+        pd.multisample.count = samples;
+        pd.multisample.mask = 0xFFFFFFFFu;
+        pd.fragment = &fs;
+        sky_pipeline.reset(wgpuDeviceCreateRenderPipeline(device, &pd));
+        sky_built_color_format = color_format;
+        sky_built_depth_format = depth_format;
+        sky_built_samples = samples;
+    }
+
+    // See Ocean::draw_sky's comment for the derivation: camRight/camUp/camFwd from the renderer's own
+    // view matrix (its rows are the camera's world-space axes: right, up, -forward), scaled by
+    // 1/proj[0] = tan(fovX/2) and 1/proj[5] = tan(fovY/2) (a skewed/off-centre frustum, which this
+    // renderer's camera does not produce, is not accounted for).
+    void write_sky_uniform(const std::array<float, 16> &view, const std::array<float, 16> &proj_gl) {
+        const float right[3] = {view[0], view[4], view[8]};
+        const float up[3] = {view[1], view[5], view[9]};
+        const float fwd[3] = {-view[2], -view[6], -view[10]};
+        const float inv_x = proj_gl[0] != 0.0f ? 1.0f / proj_gl[0] : 1.0f;
+        const float inv_y = proj_gl[5] != 0.0f ? 1.0f / proj_gl[5] : 1.0f;
+        float f[12] = {};
+        for (int k = 0; k < 3; ++k) {
+            f[k] = right[k] * inv_x;
+            f[4 + k] = up[k] * inv_y;
+            f[8 + k] = fwd[k];
+        }
+        wgpuQueueWriteBuffer(queue, sky_uniform.get(), 0, f, sizeof(f));
     }
 
     void build_sim(const Tier &tier) {
@@ -580,12 +678,30 @@ void Ocean::draw(WGPURenderPassEncoder pass, WGPUBindGroup frame_bind, WGPUBindG
     im.ensure_pipeline(tier_for(im.desc.quality), color_format, depth_format, sample_count);
     wgpuRenderPassEncoderSetPipeline(pass, im.render_pipeline.get());
     wgpuRenderPassEncoderSetBindGroup(pass, 0, frame_bind, 0, nullptr);
-    wgpuRenderPassEncoderSetBindGroup(pass, 1, env_bind, 0, nullptr);
-    wgpuRenderPassEncoderSetBindGroup(pass, 2, im.ocean_bind.get(), 0, nullptr);
+    wgpuRenderPassEncoderSetBindGroup(pass, 1, im.ocean_bind.get(), 0, nullptr);
+    // Group 2 is the SAME environment bind group the main pipeline reads at its own group 2, set once for
+    // the whole frame and never re-set per draw: leave it exactly as it was, or the next opaque/
+    // transparent draw after the ocean finds it wrong (see ocean_gpu.h's constructor comment).
+    wgpuRenderPassEncoderSetBindGroup(pass, 2, env_bind, 0, nullptr);
     wgpuRenderPassEncoderSetVertexBuffer(pass, 0, im.mesh.vbuf.get(), 0, wgpuBufferGetSize(im.mesh.vbuf.get()));
     wgpuRenderPassEncoderSetIndexBuffer(pass, im.mesh.ibuf.get(), WGPUIndexFormat_Uint32, 0,
                                         wgpuBufferGetSize(im.mesh.ibuf.get()));
     wgpuRenderPassEncoderDrawIndexed(pass, im.mesh.index_count, 1, 0, 0, 0);
+}
+
+void Ocean::draw_sky(WGPURenderPassEncoder pass, WGPUBindGroup frame_bind, WGPUBindGroup env_bind,
+                     WGPUTextureFormat color_format, WGPUTextureFormat depth_format, uint32_t sample_count,
+                     const std::array<float, 16> &view, const std::array<float, 16> &proj_gl, bool ortho) {
+    auto &im = *impl_;
+    if (!enabled() || ortho)
+        return;
+    im.write_sky_uniform(view, proj_gl);
+    im.ensure_sky_pipeline(color_format, depth_format, sample_count);
+    wgpuRenderPassEncoderSetPipeline(pass, im.sky_pipeline.get());
+    wgpuRenderPassEncoderSetBindGroup(pass, 0, frame_bind, 0, nullptr);
+    wgpuRenderPassEncoderSetBindGroup(pass, 1, im.sky_bind.get(), 0, nullptr);
+    wgpuRenderPassEncoderSetBindGroup(pass, 2, env_bind, 0, nullptr);
+    wgpuRenderPassEncoderDraw(pass, 3, 1, 0, 0);
 }
 
 } // namespace adacpp::render::detail

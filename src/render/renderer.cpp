@@ -3102,6 +3102,9 @@ struct Renderer::Impl {
         st.cull_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 
         WGPURenderPassEncoder pass = begin_pass(enc, target, true, true, "adacpp.main");
+        if (ocean_sys->enabled())
+            ocean_sys->draw_sky(pass, frame_bind.get(), environment->bind(), scene_format(), depth_format,
+                                kSampleCount, view, proj, ortho);
         wgpuRenderPassEncoderSetBindGroup(pass, 0, frame_bind.get(), 0, nullptr);
         Drawer d{*this, pass, st};
         d.lists(false, true, list_in_view);
@@ -3175,6 +3178,9 @@ struct Renderer::Impl {
         wgpuComputePassEncoderRelease(cp);
 
         WGPURenderPassEncoder pass = begin_pass(enc, target, true, false, "adacpp.early");
+        if (ocean_sys->enabled())
+            ocean_sys->draw_sky(pass, frame_bind_early.get(), environment->bind(), scene_format(), depth_format,
+                                kSampleCount, view, proj, ortho);
         wgpuRenderPassEncoderSetBindGroup(pass, 0, frame_bind_early.get(), 0, nullptr);
         Drawer early{*this, pass, st};
         early.lists(false, true, &in_view_scratch);
