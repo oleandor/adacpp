@@ -263,6 +263,49 @@ void test_reflections_on_off_and_empty_scene(NativeDevice &dev) {
     CHECK(true);
 }
 
+// A second set_ocean call, while the ocean is already enabled, must move the water: level_z is read
+// fresh from OceanDesc every frame (Ocean::simulate -> write_ocean_uniform), with no "only on enable"
+// gate anywhere in the path. Proven here without reflections or a grazing camera at all, with the
+// Stage's own top-down orthographic view: a flat plate at z = 5 is occluded by the opaque pass when the
+// water is below it (level_z = 0 < 5, the plate nearer the camera wins the depth test) and must become
+// occluded BY the water once a later call raises the water above it (level_z = 7 > 5, the water surface
+// is now the nearer one) -- the two states can only differ if the second set_ocean call's level_z
+// actually reached this frame's draw.
+void test_level_update_while_enabled_moves_the_water(NativeDevice &dev) {
+    Stage s(dev, 50.0f);
+    const float plate[] = {-10, -10, 5, 10, -10, 5, 10, 10, 5, -10, 10, 5};
+    const uint32_t plate_indices[] = {0, 1, 2, 0, 2, 3};
+    GeometryDesc gd;
+    gd.positions = plate;
+    gd.vertex_count = 4;
+    gd.indices = plate_indices;
+    gd.index_count = 6;
+    const uint32_t geometry = s.r.add_geometry(gd);
+    const uint32_t instance = s.r.add_instance(geometry);
+    InstanceDesc id;
+    id.color = {1, 0, 0, 1};
+    id.flags = kUnlit | kDoubleSided;
+    s.r.set_instance(instance, id);
+
+    OceanDesc ocean;
+    ocean.enabled = true;
+    ocean.level_z = 0.0f; // below the plate (z = 5): the plate wins the depth test, drawn opaquely first
+    s.r.set_ocean(ocean);
+    s.r.set_time(0.0);
+    s.draw();
+    const auto below = s.center(); // the plate's own red, not the water
+
+    ocean.level_z = 7.0f; // above the plate (z = 5) but clear of the Stage's own camera (z = 10): an
+                          // ordinary second call, same as a live UI change -- NOT a fresh enable
+    s.r.set_ocean(ocean);
+    s.draw();
+    const auto above = s.center(); // the water, now nearer the camera than the plate, must occlude it
+
+    CHECK(below[0] > 150 && below[1] < 50); // sanity: the plate really was visible (red) first
+    CHECK(above[0] != below[0] || above[1] != below[1] || above[2] != below[2]); // the update moved it
+    CHECK(above[1] > above[0]); // the water, teal-ish (its default colour), not the plate's red
+}
+
 // Regression for a bug where turning the ocean on in a host that had already called set_background
 // (as every host does routinely, just to mirror its own scene's background colour, e.g. the viewer's
 // SceneSync on frame 1) never got its auto sky/environment wiring: set_background used to mark
@@ -312,6 +355,7 @@ int main() {
     test_ocean_draws_and_animates(*dev);
     test_quality_tiers(*dev);
     test_reflections_on_off_and_empty_scene(*dev);
+    test_level_update_while_enabled_moves_the_water(*dev);
     test_ocean_enables_environment_after_routine_set_background(*dev);
     test_bad_input_does_not_crash(*dev);
     std::printf("%d checks, %d failed\n", checks, failures);

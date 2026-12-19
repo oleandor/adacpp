@@ -474,8 +474,16 @@ struct VSOut {
   // world.xy: horizontal + the two horizontal FFT offsets (disp.x, disp.z); world.z: still-water level +
   // the vertical offset (disp.y) -- the one swizzle the simulation's output needs for a z-up world.
   let world = vec3<f32>(xy.x + disp.x, xy.y + disp.z, U.center.z + disp.y);
+  // o.rel (camera-relative) is for the fragment shader's distance/view-vector only (fresnelWater, the
+  // sun-glitter term): F.view_proj already carries the camera's own translation (every other shader in
+  // this renderer projects the ABSOLUTE world position, e.g. shaders.h's `frame.view_proj * vec4(world,
+  // 1.0)` -- see its own frame.cam_pos uses, all for lighting, never for the clip position), so applying
+  // it a second time here, to o.rel instead of world, shifted the whole surface by -cam_pos in world
+  // space every frame: invisible against an empty background (Phase 1/1b never exercised the ocean
+  // against competing opaque depth), but silently wrong depth everywhere, including against water level
+  // changes bigger than the camera-height error happened to hide.
   o.rel = world - F.cam_pos.xyz;
-  o.pos = F.view_proj * vec4<f32>(o.rel, 1.0);
+  o.pos = F.view_proj * vec4<f32>(world, 1.0);
   o.xy = xy;
   o.height = disp.y;
   return o;
