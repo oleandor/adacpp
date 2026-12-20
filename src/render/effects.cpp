@@ -42,6 +42,13 @@ AppearanceDesc sanitize_appearance(const AppearanceDesc &desc) {
     out.weathering_strength = std::clamp(out.weathering_strength, 0.0f, 1.0f);
     if (!std::isfinite(out.waterline_z))
         out.waterline_z = 0.0f;
+    if (!std::isfinite(out.sun_elevation))
+        out.sun_elevation = 0.6458f;
+    out.sun_elevation = std::clamp(out.sun_elevation, -1.5f, 1.5f); // never quite the pole either way
+    if (!std::isfinite(out.sun_azimuth))
+        out.sun_azimuth = 0.9f;
+    for (float &c : out.sun_color)
+        c = std::isfinite(c) ? std::clamp(c, 0.0f, 4.0f) : 1.0f; // > 1 lets Evening's warm tone stay bright
     return out;
 }
 

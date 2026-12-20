@@ -147,32 +147,30 @@ float ocean_spectrum(const std::array<float, 2> &k, const OceanDesc &desc) {
 }
 
 
-namespace {
-// Mid-morning, a little to the side: world elevation/azimuth (xy-plane, measured from +x), z-up.
-constexpr float kSunElevation = 0.65f;
-constexpr float kSunAzimuth = 0.9f;
-} // namespace
-
-std::array<float, 3> ocean_sun_direction() {
-    return {std::cos(kSunElevation) * std::cos(kSunAzimuth), std::cos(kSunElevation) * std::sin(kSunAzimuth),
-            std::sin(kSunElevation)};
+std::array<float, 3> ocean_sun_direction(float sun_elevation, float sun_azimuth) {
+    return {std::cos(sun_elevation) * std::cos(sun_azimuth), std::cos(sun_elevation) * std::sin(sun_azimuth),
+            std::sin(sun_elevation)};
 }
 
-EnvImage ocean_sky_environment(float haze, uint32_t width, uint32_t height) {
+EnvImage ocean_sky_environment(float sun_elevation, float sun_azimuth, bool overcast, float haze, uint32_t width,
+                                uint32_t height) {
     // The renderer's default environment frame (EnvironmentDesc::up = {0, 0, 1}, rotation = 0) maps a
     // world direction (x, y, z) to the environment's own +y-up frame as (ex, ey, ez) = (x, z, -y) (derived
     // from Renderer::Impl::write_effects' basis for that up/rotation); sky_environment's own sun_dir is
     // (cos(se) sin(az), sin(se), -cos(se) cos(az)) in that frame. Matching the two: se stays the world
     // elevation, and az = pi/2 - (world azimuth).
-    return sky_environment(kSunElevation, kPi * 0.5f - kSunAzimuth, haze, width, height);
+    return sky_environment(sun_elevation, kPi * 0.5f - sun_azimuth, overcast, haze, width, height);
 }
 
-std::array<float, 3> ocean_horizon_color(float haze) {
+std::array<float, 3> ocean_horizon_color(bool overcast, float haze) {
     haze = std::clamp(haze, 0.0f, 1.0f);
-    return {0.55f + 0.30f * haze, 0.62f + 0.20f * haze, 0.72f}; // sky_environment's own `horizon`
+    if (overcast)
+        return {0.62f, 0.64f, 0.66f}; // sky_environment's own overcast `cloud`, flat and unsaturated
+    return {0.55f + 0.30f * haze, 0.62f + 0.20f * haze, 0.72f}; // sky_environment's own clear-sky `horizon`
 }
 
-EnvImage sky_environment(float sun_elevation, float sun_azimuth, float haze, uint32_t width, uint32_t height) {
+EnvImage sky_environment(float sun_elevation, float sun_azimuth, bool overcast, float haze, uint32_t width,
+                          uint32_t height) {
     haze = std::clamp(haze, 0.0f, 1.0f);
     EnvImage img;
     img.width = width;
@@ -181,9 +179,50 @@ EnvImage sky_environment(float sun_elevation, float sun_azimuth, float haze, uin
     const float se = std::clamp(sun_elevation, -1.55f, 1.55f);
     const std::array<float, 3> sun_dir{std::cos(se) * std::sin(sun_azimuth), std::sin(se),
                                        -std::cos(se) * std::cos(sun_azimuth)};
+    // Low sun (Evening): warm the whole sky, not just the disk -- a real sunset/sunrise sky reddens well
+    // beyond the sun itself. 0 above ~20 deg elevation, 1 at the horizon.
+    const float warm = std::clamp(1.0f - se / 0.35f, 0.0f, 1.0f);
+    const std::array<float, 3> warm_tint{1.08f, 0.85f, 0.62f};
+    auto apply_warmth = [&](std::array<float, 3> c) {
+        for (int k = 0; k < 3; ++k)
+            c[k] *= 1.0f + (warm_tint[k] - 1.0f) * warm;
+        return c;
+    };
+    const std::array<float, 3> sea{0.015f, 0.05f, 0.07f}; // looking down: a dim sea-coloured underside
+    if (overcast) {
+        // A flat, bright, sunless cloud deck (Visualize's own Overcast preset -- the harbour reference
+        // photo's own soft, no-hard-shadow light): a little darker toward the horizon (real overcast skies
+        // still have SOME gradient), a touch brighter on the sun's own side (clouds are not perfectly
+        // opaque), no disk and no haze-dependent tinting at all.
+        const std::array<float, 3> cloud = apply_warmth({0.68f, 0.70f, 0.72f});
+        const std::array<float, 3> cloud_low = apply_warmth({0.58f, 0.60f, 0.62f});
+        for (uint32_t y = 0; y < height; ++y) {
+            for (uint32_t x = 0; x < width; ++x) {
+                const auto d = env_direction((x + 0.5f) / width, (y + 0.5f) / height);
+                const float up = d[1];
+                std::array<float, 3> c{};
+                if (up >= 0.0f) {
+                    const float t = std::pow(up, 0.6f);
+                    for (int k = 0; k < 3; ++k)
+                        c[k] = cloud_low[k] + (cloud[k] - cloud_low[k]) * t;
+                    // The sun's own side of an overcast sky still reads a little brighter: a very broad,
+                    // low-contrast bias, never a disk (exponent 2, not in the thousands).
+                    const float cang = std::max(0.0f, d[0] * sun_dir[0] + d[1] * sun_dir[1] + d[2] * sun_dir[2]);
+                    const float side = cang * cang * 0.12f;
+                    for (float &v : c)
+                        v += side;
+                } else {
+                    const float t = std::min(1.0f, -up * 4.0f);
+                    for (int k = 0; k < 3; ++k)
+                        c[k] = cloud_low[k] * (1.0f - t) + sea[k] * t;
+                }
+                std::copy(c.begin(), c.end(), img.rgb.begin() + (size_t(y) * width + x) * 3);
+            }
+        }
+        return img;
+    }
     const std::array<float, 3> zenith{0.10f, 0.28f, 0.62f};
     const std::array<float, 3> horizon{0.55f + 0.30f * haze, 0.62f + 0.20f * haze, 0.72f};
-    const std::array<float, 3> sea{0.015f, 0.05f, 0.07f}; // looking down: a dim sea-coloured underside
     const float sun_strength = 10.0f * (1.0f - 0.6f * haze);
     for (uint32_t y = 0; y < height; ++y) {
         for (uint32_t x = 0; x < width; ++x) {
@@ -194,24 +233,29 @@ EnvImage sky_environment(float sun_elevation, float sun_azimuth, float haze, uin
                 const float t = std::pow(up, 0.45f + 0.5f * haze);
                 for (int k = 0; k < 3; ++k)
                     c[k] = horizon[k] + (zenith[k] - horizon[k]) * t;
+                c = apply_warmth(c);
             } else {
                 const float t = std::min(1.0f, -up * 4.0f);
                 for (int k = 0; k < 3; ++k)
                     c[k] = horizon[k] * (1.0f - t) + sea[k] * t;
+                c = apply_warmth(c);
             }
-            // The sun disk's own angular size at this texture's resolution (512x256 equirect, ~0.7 deg a
-            // texel): tight enough that it still reads as a small bright point rather than a blown-out
-            // patch, but not so tight it falls between texels as the camera turns. Previously 2000/32 with
-            // much larger multipliers put the still-overexposed (> 1.0 before tonemapping) radius at about
-            // 4.5 deg for the disk and 17 deg for the glow -- a blown-out patch many times the real sun's
-            // own ~0.5 deg, not a point; these numbers bring that down to roughly 2 and 5-6 deg.
+            // The sun disk's own angular size at this texture's resolution (1024x512 equirect, ~0.35 deg a
+            // texel): small enough to read as a point, not a glare, yet still a few texels across so it
+            // does not flicker between samples as the camera turns. Earlier rounds' 2000/32 and 6000/180
+            // put the still-overexposed (> 1.0 before tonemapping) radius at about 4.5/17 deg then 1.2/2.2
+            // deg -- both still a visible glare at eye level, not the small bright point a photo shows;
+            // these numbers (20000/300, much lower multipliers) bring the glow term under 1.0 everywhere
+            // (a gentle brightening, never its own blown-out halo) and the disk's own radius under a
+            // degree.
             const float cang = d[0] * sun_dir[0] + d[1] * sun_dir[1] + d[2] * sun_dir[2];
-            const float disk = std::pow(std::clamp(cang, 0.0f, 1.0f), 6000.0f);
-            const float glow = std::pow(std::clamp(cang, 0.0f, 1.0f), 180.0f) * 0.28f;
-            const float s = sun_strength * (disk * 16.0f + glow) * std::max(sun_dir[1] + 0.05f, 0.0f);
-            c[0] += s;
-            c[1] += s * 0.92f;
-            c[2] += s * 0.80f;
+            const float disk = std::pow(std::clamp(cang, 0.0f, 1.0f), 20000.0f);
+            const float glow = std::pow(std::clamp(cang, 0.0f, 1.0f), 300.0f) * 0.15f;
+            const float s = sun_strength * (disk * 10.0f + glow) * std::max(sun_dir[1] + 0.05f, 0.0f);
+            std::array<float, 3> sun_rgb{s, s * 0.92f, s * 0.80f};
+            sun_rgb = apply_warmth(sun_rgb);
+            for (int k = 0; k < 3; ++k)
+                c[k] += sun_rgb[k];
             std::copy(c.begin(), c.end(), img.rgb.begin() + (size_t(y) * width + x) * 3);
         }
     }

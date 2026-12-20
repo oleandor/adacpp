@@ -167,6 +167,11 @@ struct Ocean::Impl {
     WGPUQueue queue;
     OceanDesc desc;
     bool have_desc = false;
+    // AppearanceDesc's own sun, passed in fresh every simulate() call (cheap: write_ocean_uniform already
+    // runs every frame the ocean is on) -- see ocean_gpu.h's own comment on why the ocean's sun and the
+    // sky/model's must always agree.
+    float sun_elevation = 0.6458f;
+    float sun_azimuth = 0.9f;
     OceanQuality built_quality = OceanQuality::Low;
     bool sim_built = false;
     bool spectrum_dirty = true;
@@ -618,7 +623,7 @@ struct Ocean::Impl {
         f[29] = kGridRadius;
         f[30] = 0.0015f; // unresolved capillary roughness added to the slope covariance
         f[31] = 1.0f;    // foam gain
-        const auto sun = fx::ocean_sun_direction();
+        const auto sun = fx::ocean_sun_direction(sun_elevation, sun_azimuth);
         f[32] = sun[0];
         f[33] = sun[1];
         f[34] = sun[2];
@@ -715,8 +720,11 @@ bool Ocean::enabled() const {
     return impl_->have_desc && impl_->desc.enabled;
 }
 
-void Ocean::simulate(WGPUCommandEncoder enc, double time, const std::array<float, 3> &cam_pos) {
+void Ocean::simulate(WGPUCommandEncoder enc, double time, const std::array<float, 3> &cam_pos, float sun_elevation,
+                     float sun_azimuth) {
     auto &im = *impl_;
+    im.sun_elevation = sun_elevation;
+    im.sun_azimuth = sun_azimuth;
     if (!enabled() || !im.sim_built)
         return;
     const Tier tier = tier_for(im.desc.quality);

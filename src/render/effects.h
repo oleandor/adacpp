@@ -92,6 +92,18 @@ struct AppearanceDesc {
     // would need a fifth bind group to add one; cheap to skip, not cheap to add).
     bool shadows = true;
     bool high_quality_shadows = false;
+    // Lighting presets (Visualize's own Sunny/Overcast/Evening): the world-space sun's own elevation/
+    // azimuth (radians, above/around the horizon -- the SAME convention fx::sky_environment takes) and a
+    // linear-RGB tint (warm for Evening; {1,1,1} un-tinted for Sunny/Overcast). `overcast` swaps the
+    // procedural sky for a flat, sunless grey-cloud look (fx::ocean_sky_environment) and halves the sun
+    // shadow's own darkening (shaders.h's shadow_factor) for the "weak, soft shadow" an overcast sky casts
+    // -- the direction/elevation still matter even then (a real overcast sky still has a brighter side),
+    // just softened, not removed. A preset is the host's own concept (cui-ocean's LightingPreset): this is
+    // only ever the continuous knobs a preset sets, so "adjustable elevation/azimuth" needs no new seam.
+    float sun_elevation = 0.6458f; // ~37 deg: Sunny's own default, from the side (see sun_azimuth)
+    float sun_azimuth = 0.9f;      // ~51.6 deg
+    std::array<float, 3> sun_color{1.0f, 1.0f, 1.0f};
+    bool overcast = false;
 };
 
 // Clamps every field to a valid, stable range (jitter/weathering strength to 0..1); pure data validation,
@@ -263,26 +275,34 @@ EnvImage studio_environment(uint32_t width = 512, uint32_t height = 256);
 // Box-filtered to width x height (any size in, power-of-two sizes out are what the renderer uses).
 EnvImage resample(const EnvImage &src, uint32_t width, uint32_t height);
 
-// A fixed, pleasant sun position (used consistently for the ocean's own lighting -- Ocean::draw's sun
-// glitter and diffuse term, ocean_shaders.h's `U.sun` -- and for ocean_sky_environment below, shown as the
-// background and sky reflection while the ocean is on: the two must agree, or the glitter would not line
-// up with the bright spot in its own reflection). World xyz, z-up, unit length.
-std::array<float, 3> ocean_sun_direction();
+// AppearanceDesc's own sun_elevation/sun_azimuth, converted to a world xyz direction, z-up, unit length
+// (used consistently for the ocean's own lighting -- Ocean::draw's sun glitter and diffuse term,
+// ocean_shaders.h's `U.sun` -- and for ocean_sky_environment below, shown as the background and sky
+// reflection while the ocean is on: the two must agree, or the glitter would not line up with the bright
+// spot in its own reflection). Defaults match AppearanceDesc's own, for a caller with no appearance of its
+// own to read (a test, or the ocean before Visualize's first setAppearance).
+std::array<float, 3> ocean_sun_direction(float sun_elevation = 0.6458f, float sun_azimuth = 0.9f);
 // ocean_sun_direction(), as the equirectangular image sky_environment bakes (same sun, converted into the
 // environment's own +y-up frame for the renderer's default EnvironmentDes::up = {0, 0, 1}, rotation = 0).
-EnvImage ocean_sky_environment(float haze = 0.3f, uint32_t width = 512, uint32_t height = 256);
+// `overcast`: a flat, sunless grey-cloud sky (AppearanceDesc::overcast) instead of the clear-sky gradient
+// below -- elevation/azimuth still shape it a little (a touch brighter toward the sun's own side, as a
+// real overcast sky still is), just with no disk and far less contrast.
+EnvImage ocean_sky_environment(float sun_elevation = 0.6458f, float sun_azimuth = 0.9f, bool overcast = false,
+                                float haze = 0.3f, uint32_t width = 1024, uint32_t height = 512);
 // A flat stand-in for ocean_sky_environment(), for Renderer::set_background (which takes one colour, not an
 // image): the same horizon band, but never the sun disk itself (sky_environment's own horizon colour alone
 // would risk landing exactly on the sun at some azimuths; this does not sample the image at all).
-std::array<float, 3> ocean_horizon_color(float haze = 0.3f);
+std::array<float, 3> ocean_horizon_color(bool overcast = false, float haze = 0.3f);
 
-// A procedural clear-sky environment (sun, Rayleigh-ish blue gradient to the zenith, a hazy horizon band)
-// in the same equirectangular, +y-up frame as studio_environment: the ocean's background and the source of
-// its sky reflection (Renderer uses this, not the Hillaire multi-scatter LUTs web-ocean's own sky.js
-// builds, which are not ported -- see ocean_shaders.h). `sun_elevation` / `sun_azimuth` in radians above /
-// around the horizon (environment frame); `haze` 0..1 thickens the horizon band and desaturates the sun.
-EnvImage sky_environment(float sun_elevation, float sun_azimuth, float haze = 0.3f, uint32_t width = 512,
-                          uint32_t height = 256);
+// A procedural sky environment (sun, Rayleigh-ish blue gradient to the zenith, a hazy horizon band) in the
+// same equirectangular, +y-up frame as studio_environment: the ocean's background and the source of its
+// sky reflection (Renderer uses this, not the Hillaire multi-scatter LUTs web-ocean's own sky.js builds,
+// which are not ported -- see ocean_shaders.h). `sun_elevation` / `sun_azimuth` in radians above / around
+// the horizon (environment frame); `overcast` swaps the sun disk and blue gradient for a flat, brighter-
+// toward-the-sun grey cloud look (Visualize's own Overcast lighting preset); `haze` 0..1 thickens the
+// horizon band and desaturates the sun (clear-sky only).
+EnvImage sky_environment(float sun_elevation, float sun_azimuth, bool overcast = false, float haze = 0.3f,
+                          uint32_t width = 512, uint32_t height = 256);
 
 // The ocean's spectrum, ported to the CPU from ocean_shaders.h's SIM_INIT so it can be unit-tested without a
 // GPU (see the note above fx::flicker_value): JONSWAP fetch-limited wind sea plus a narrow swell, with

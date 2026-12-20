@@ -134,7 +134,7 @@ void test_ocean_spectrum_grows_with_wind_and_swell() {
 void test_sky_environment_shape() {
     // Sun high in a hazy sky: the zenith-ish direction (straight up, +y in the environment frame) should
     // be darker than the horizon band (more haze, closer to the sun's glow), and both finite and positive.
-    const auto img = fx::sky_environment(1.2f, 0.0f, 0.6f, 32, 16);
+    const auto img = fx::sky_environment(1.2f, 0.0f, false, 0.6f, 32, 16);
     CHECK(img.width == 32 && img.height == 16);
     CHECK(img.rgb.size() == size_t(32) * 16 * 3);
     for (float c : img.rgb)
@@ -150,6 +150,40 @@ void test_sky_environment_shape() {
     CHECK(sample(horizon) > 0.0f);
 }
 
+// Visualize's own Overcast lighting preset: a flat, sunless grey sky -- no direction should ever read as
+// dramatically brighter than another the way a sun disk would (unlike the clear-sky case, which this test
+// would fail for: a direction right at the sun is orders of magnitude brighter).
+void test_sky_environment_overcast_has_no_sun_disk() {
+    const auto img = fx::sky_environment(0.6458f, 0.9f, true, 0.3f, 64, 32);
+    CHECK(img.width == 64 && img.height == 32);
+    // Only the SKY half (looking down at the dim sea reflection is deliberately much darker than any
+    // cloud, overcast or not -- not what this test is about).
+    float lo = 1e9f, hi = -1e9f;
+    for (uint32_t y = 0; y < img.height; ++y) {
+        for (uint32_t x = 0; x < img.width; ++x) {
+            const auto d = fx::env_direction((x + 0.5f) / img.width, (y + 0.5f) / img.height);
+            if (d[1] < 0.0f)
+                continue;
+            const float *p = &img.rgb[(size_t(y) * img.width + x) * 3];
+            const float v = p[0] + p[1] + p[2];
+            CHECK(std::isfinite(v) && v >= 0.0f);
+            lo = std::min(lo, v);
+            hi = std::max(hi, v);
+        }
+    }
+    CHECK(hi < lo * 3.0f); // nowhere close to a disk's own many-times-brighter peak
+}
+
+// ocean_sun_direction: elevation/azimuth are adjustable (Visualize's own lighting controls), not fixed.
+void test_ocean_sun_direction_follows_elevation_azimuth() {
+    const auto low = fx::ocean_sun_direction(0.1f, 0.0f);
+    const auto high = fx::ocean_sun_direction(1.3f, 0.0f);
+    CHECK(high[2] > low[2]); // a higher elevation sun stands more over the horizon (world z)
+    const auto east = fx::ocean_sun_direction(0.5f, 0.0f);
+    const auto north = fx::ocean_sun_direction(0.5f, 1.5708f);
+    CHECK(std::fabs(east[0] - north[0]) > 0.5f); // a different azimuth is a different horizontal direction
+}
+
 } // namespace
 
 int main() {
@@ -160,6 +194,8 @@ int main() {
     test_donelan_banner_normalised_and_symmetric();
     test_ocean_spectrum_grows_with_wind_and_swell();
     test_sky_environment_shape();
+    test_sky_environment_overcast_has_no_sun_disk();
+    test_ocean_sun_direction_follows_elevation_azimuth();
     std::fprintf(stderr, "%d checks, %d failed\n", checks, failures);
     return failures == 0 ? 0 : 1;
 }

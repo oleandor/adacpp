@@ -27,7 +27,7 @@ constexpr uint32_t kSegmentOpen = 1u << 2;      // internal: a segment state fla
 constexpr uint32_t kPoints = 1u << 10;          // internal: a points instance, for vs_wide
 constexpr uint32_t kDashed = 1u << 13;          // internal: a dashed lines instance (material.y dash, .z gap)
 constexpr size_t kInstanceBytes = 144;          // WGSL `Instance`
-constexpr size_t kFrameBytes = 848;             // WGSL `Frame` (832 + the trailing `appearance` field)
+constexpr size_t kFrameBytes = 864;              // WGSL `Frame` (832 + `appearance` + `sun_color_overcast`)
 constexpr size_t kRampBytes = 48;               // WGSL `Ramp`
 constexpr size_t kRampSlots = 256;              // slot 0 = none, then Renderer::kMaxEmissiveRamps
 constexpr uint32_t kFxLinear = 1u, kFxIbl = 2u; // WGSL FX_* flags
@@ -2398,7 +2398,7 @@ struct Renderer::Impl {
         // scene) instead of the camera-tracking headlight every other mode uses. `l = -frame.light_dir.xyz`
         // is the shader's "direction to the light", so this is the sun direction negated.
         if (appearance.realistic) {
-            const auto sun = fx::ocean_sun_direction();
+            const auto sun = fx::ocean_sun_direction(appearance.sun_elevation, appearance.sun_azimuth);
             frame[20] = -sun[0];
             frame[21] = -sun[1];
             frame[22] = -sun[2];
@@ -2426,6 +2426,14 @@ struct Renderer::Impl {
         frame[209] = appearance.jitter_strength;
         frame[210] = appearance.waterline_z;
         frame[211] = appearance.realistic ? 1.0f : 0.0f;
+        // Lighting presets (effects.h AppearanceDesc): the sun's own linear-RGB tint (Evening's warm
+        // colour; {1,1,1} un-tinted otherwise), and whether the sky is overcast (softens the shadow term --
+        // shaders.h's shadow_factor -- for a weak, soft-edged shadow instead of removing it outright, since
+        // a real overcast sky still has a brighter side).
+        frame[212] = appearance.sun_color[0];
+        frame[213] = appearance.sun_color[1];
+        frame[214] = appearance.sun_color[2];
+        frame[215] = appearance.overcast ? 1.0f : 0.0f;
         wgpuQueueWriteBuffer(queue, buf, 0, frame, sizeof(frame));
     }
 
@@ -2492,6 +2500,22 @@ struct Renderer::Impl {
             if (e && detail::Particles::alive(*e, time))
                 return true;
         return false;
+    }
+
+    // Regenerates the ocean's own procedural sky/background from the CURRENT appearance's sun/overcast
+    // (set_ocean's own first-enable call, and set_appearance below, whenever a lighting preset changes the
+    // sun while the ocean is already on) -- skipped once the host has taken the environment over itself
+    // (env_touched_by_host), same condition set_ocean's own call already honours.
+    void refresh_ocean_sky() {
+        if (env_touched_by_host || !ocean_sys->enabled())
+            return;
+        environment->set_image(fx::ocean_sky_environment(appearance.sun_elevation, appearance.sun_azimuth,
+                                                           appearance.overcast));
+        const auto horizon = fx::ocean_horizon_color(appearance.overcast);
+        clear[0] = horizon[0];
+        clear[1] = horizon[1];
+        clear[2] = horizon[2];
+        clear[3] = 1.0f;
     }
 
     // The colour the target is cleared to: the background, or in the HDR target the linear light the tone
@@ -2947,7 +2971,7 @@ struct Renderer::Impl {
             return std::array<float, 3>{r[0] / w, r[1] / w, r[2] / w};
         };
 
-        const auto sun = fx::ocean_sun_direction();
+        const auto sun = fx::ocean_sun_direction(appearance.sun_elevation, appearance.sun_azimuth);
         float light_fwd[3] = {-sun[0], -sun[1], -sun[2]}; // the direction the light travels
         float up_ref[3] = {0, 0, 1};
         if (std::fabs(light_fwd[0] * up_ref[0] + light_fwd[1] * up_ref[1] + light_fwd[2] * up_ref[2]) > 0.99f)
@@ -3653,7 +3677,7 @@ struct Renderer::Impl {
 
         WGPUCommandEncoderDescriptor ed = WGPU_COMMAND_ENCODER_DESCRIPTOR_INIT;
         WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(device, &ed);
-        ocean_sys->simulate(enc, time, {cam[0], cam[1], cam[2]});
+        ocean_sys->simulate(enc, time, {cam[0], cam[1], cam[2]}, appearance.sun_elevation, appearance.sun_azimuth);
         encode_shadow_pass(enc, view_proj);
         const detail::OceanReflection reflection = encode_reflection_pass(enc);
         if (cull_occlusion && item_count > 0 && scene_triangles >= kOcclusionMinTriangles)
@@ -4191,7 +4215,17 @@ const EnvironmentDesc &Renderer::environment() const {
 }
 
 void Renderer::set_appearance(const AppearanceDesc &appearance) {
-    impl_->appearance = sanitize_appearance(appearance);
+    const AppearanceDesc sanitized = sanitize_appearance(appearance);
+    // A lighting preset changing the sun or overcast while the ocean is already on means its own sky/
+    // background needs regenerating too (set_ocean's own first-enable call does the same); cheap enough to
+    // just compare and skip when nothing relevant moved (sky generation is not free, and set_appearance can
+    // be called every time a UI slider fires).
+    const bool sky_changed = sanitized.sun_elevation != impl_->appearance.sun_elevation ||
+                             sanitized.sun_azimuth != impl_->appearance.sun_azimuth ||
+                             sanitized.overcast != impl_->appearance.overcast;
+    impl_->appearance = sanitized;
+    if (sky_changed)
+        impl_->refresh_ocean_sky();
 }
 
 const AppearanceDesc &Renderer::appearance() const {
@@ -4235,9 +4269,7 @@ void Renderer::set_ocean(const OceanDesc &desc) {
         return;
     if (sanitized.enabled && !was_enabled) {
         impl_->env.enabled = true;
-        impl_->environment->set_image(fx::ocean_sky_environment());
-        const auto horizon = fx::ocean_horizon_color();
-        set_background(horizon[0], horizon[1], horizon[2], 1.0f);
+        impl_->refresh_ocean_sky();
     } else if (!sanitized.enabled && was_enabled) {
         impl_->env.enabled = false;
         impl_->environment->set_image(fx::EnvImage{});

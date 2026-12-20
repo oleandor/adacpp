@@ -48,9 +48,14 @@ public:
     bool enabled() const;
 
     // Runs this frame's spectrum evolution + inverse FFT, and writes the uniform draw() will use (cheap
-    // enough to call every frame the ocean is on; does nothing when it is not). Call once per render(),
-    // before the pass that draws the surface, once `cam_pos` (the frame's camera position) is known.
-    void simulate(WGPUCommandEncoder enc, double time, const std::array<float, 3> &cam_pos);
+    // enough to call every frame the ocean is on; does nothing when it is not, besides remembering the sun
+    // for the next time it is). Call once per render(), before the pass that draws the surface, once
+    // `cam_pos` (the frame's camera position) is known. `sun_elevation`/`sun_azimuth` are AppearanceDesc's
+    // own (radians, the same convention fx::ocean_sun_direction takes): kept in step with the model/sky's
+    // own sun every frame, cheaply, rather than a separate setter only Visualize's own appearance changes
+    // would remember to call.
+    void simulate(WGPUCommandEncoder enc, double time, const std::array<float, 3> &cam_pos,
+                  float sun_elevation = 0.6458f, float sun_azimuth = 0.9f);
 
     // Draws the surface into the pass already open: sets bind groups 0 (frame, `frame_bind`), 1 (the
     // ocean's own data), 2 (environment, `env_bind` -- the SAME slot and bind group object the main

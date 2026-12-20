@@ -49,6 +49,10 @@ struct Frame {
     // waterline world z the weathering term measures distance from, w = 1.0 when realistic shading
     // is on (else the fragment shader's lighting is the plain headlight/ambient look, unchanged).
     appearance: vec4<f32>,
+    // Lighting presets (effects.h AppearanceDesc): xyz = the sun's own linear-RGB tint (Evening's warm
+    // colour; {1,1,1} un-tinted for Sunny/Overcast), w = 1.0 when the sky is overcast (shadow_factor halves
+    // the shadow term's own darkening then, for a weak, soft-edged shadow instead of none at all).
+    sun_color_overcast: vec4<f32>,
 };
 
 struct Light {
@@ -934,12 +938,20 @@ fn shadow_factor(world: vec3<f32>, n: vec3<f32>, l: vec3<f32>) -> f32 {
     }
     let uv = ndc * vec2<f32>(0.5, -0.5) + vec2<f32>(0.5, 0.5);
     let depth_ref = clamp(clip.z / clip.w, 0.0, 1.0);
+    var raw = 1.0;
     if (cascade == 0) {
-        return sample_cascade(shadow_tex0, uv, depth_ref);
+        raw = sample_cascade(shadow_tex0, uv, depth_ref);
     } else if (cascade == 1) {
-        return sample_cascade(shadow_tex1, uv, depth_ref);
+        raw = sample_cascade(shadow_tex1, uv, depth_ref);
+    } else {
+        raw = sample_cascade(shadow_tex2, uv, depth_ref);
     }
-    return sample_cascade(shadow_tex2, uv, depth_ref);
+    // Overcast (Visualize's own lighting preset): a real overcast sky still casts a shadow, just a weak,
+    // soft-edged one (the cloud layer scatters light into it) -- halfway back to fully lit, not removed.
+    if (frame.sun_color_overcast.w > 0.5) {
+        return mix(1.0, raw, 0.5);
+    }
+    return raw;
 }
 
 fn ibl(n: vec3<f32>, v: vec3<f32>, diffuse: vec3<f32>, f0: vec3<f32>, rough: f32, specular: bool) -> vec3<f32> {
@@ -1043,10 +1055,16 @@ fn fs_main(in: VOut) -> @location(0) vec4<f32> {
         let specular = in.material.z > 0.5;
         let f0 = mix(vec3<f32>(0.04), rgb, metal);
         // The sun shadow only ever attenuates the direct term (irradiance): ambient (params.x) and IBL stay
-        // lit, the same way a real shadow still leaves a surface lit by the open sky.
+        // lit, the same way a real shadow still leaves a surface lit by the open sky. The sun's own tint
+        // (Evening's warm colour; {1,1,1} un-tinted otherwise) only ever colours the direct term too -- the
+        // ambient sky stays its own colour, the same reason a real sunset still leaves shadows blue-ish,
+        // not orange.
         let shadow = shadow_factor(in.world, n, l);
-        let irradiance = frame.params.y * clamp(dot(n, l), 0.0, 1.0) * shadow;
-        var out_rgb = diffuse * (frame.params.x + irradiance) / PI;
+        // Un-tinted outside realistic mode: the camera headlight is not "the sun", whatever a lighting
+        // preset last left frame.sun_color_overcast at.
+        let sun_tint = select(vec3<f32>(1.0), frame.sun_color_overcast.rgb, frame.appearance.w > 0.5);
+        let irradiance = frame.params.y * clamp(dot(n, l), 0.0, 1.0) * shadow * sun_tint;
+        var out_rgb = diffuse * (vec3<f32>(frame.params.x) + irradiance) / PI;
         if (specular) {
             out_rgb = out_rgb + irradiance * brdf_ggx(l, v, n, f0, rough);
         }

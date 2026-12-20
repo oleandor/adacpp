@@ -397,6 +397,10 @@ AppearanceDesc appearance_from_json(const std::string &text) {
         d.waterline_z = num(o, "waterlineZ", d.waterline_z);
         d.shadows = flag(o, "shadows", d.shadows);
         d.high_quality_shadows = flag(o, "highQualityShadows", d.high_quality_shadows);
+        d.sun_elevation = num(o, "sunElevation", d.sun_elevation);
+        d.sun_azimuth = num(o, "sunAzimuth", d.sun_azimuth);
+        d.sun_color = vec3(o, "sunColor", d.sun_color);
+        d.overcast = flag(o, "overcast", d.overcast);
         return sanitize_appearance(d);
     });
 }

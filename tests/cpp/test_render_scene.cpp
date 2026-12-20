@@ -2091,6 +2091,63 @@ void test_shadows_empty_scene(NativeDevice &dev) {
     CHECK(true);
 }
 
+// Lighting presets (effects.h AppearanceDesc::sun_elevation/sun_azimuth/sun_color/overcast): overcast
+// softens the shadow term (shaders.h's shadow_factor halves it), and the sun's own tint only colours the
+// direct (sun-lit) term, not a surface lit by ambient alone.
+void test_lighting_presets(NativeDevice &dev) {
+    Stage s(dev, -10, 10, -10, 10);
+    const uint32_t receiver = add_rect(s.r, -9, -9, 9, 9, 0, {0.6f, 0.6f, 0.6f, 1}, 0);
+    InstanceDesc rd = s.r.instance_desc(receiver);
+    rd.metalness = 0.0f;
+    rd.roughness = 1.0f;
+    s.r.set_instance(receiver, rd);
+    const auto sun = fx::ocean_sun_direction();
+    const float h = 5.0f;
+    const float caster_x = h * sun[0] / sun[2];
+    const float caster_y = h * sun[1] / sun[2];
+    const uint32_t caster =
+        add_rect(s.r, caster_x - 1, caster_y - 1, caster_x + 1, caster_y + 1, h, {0.6f, 0.6f, 0.6f, 1}, 0);
+    InstanceDesc cd = s.r.instance_desc(caster);
+    cd.metalness = 0.0f;
+    cd.roughness = 1.0f;
+    s.r.set_instance(caster, cd);
+    s.r.set_lighting(0.3f, 1.2f);
+
+    AppearanceDesc clear_sky;
+    clear_sky.realistic = true;
+    clear_sky.jitter_strength = 0.0f;
+    clear_sky.weathering_strength = 0.0f;
+    clear_sky.shadows = true;
+    clear_sky.overcast = false;
+    s.r.set_appearance(clear_sky);
+    s.draw();
+    const auto shadowed_clear = s.at(0, 0);
+
+    AppearanceDesc overcast = clear_sky;
+    overcast.overcast = true;
+    s.r.set_appearance(overcast);
+    s.draw();
+    const auto shadowed_overcast = s.at(0, 0);
+    // A weak, soft shadow: still visibly darker than fully lit (not removed outright), but less dark than
+    // the clear-sky shadow at the exact same spot.
+    const auto lit_overcast = s.at(6, -6);
+    CHECK(shadowed_overcast[1] > shadowed_clear[1]);
+    CHECK(lit_overcast[1] > shadowed_overcast[1] + 5);
+
+    AppearanceDesc warm = clear_sky;
+    warm.sun_color = {1.0f, 0.7f, 0.45f}; // Evening's own warm tint
+    s.r.set_appearance(warm);
+    s.draw();
+    const auto lit_warm = s.at(6, -6);
+    s.r.set_appearance(clear_sky); // re-drawn fresh (un-tinted) for a fair same-point ratio comparison
+    s.draw();
+    const auto lit_neutral = s.at(6, -6);
+    // Warmer: red grows relative to blue at the SAME lit point, un-tinted sky stays roughly neutral.
+    const float warm_ratio = float(lit_warm[0]) / float(std::max(lit_warm[2], 1));
+    const float neutral_ratio = float(lit_neutral[0]) / float(std::max(lit_neutral[2], 1));
+    CHECK(warm_ratio > neutral_ratio + 0.05f);
+}
+
 // Bloom: a small bright square glows onto the background around it, only with bloom on.
 void test_bloom(NativeDevice &dev) {
     Stage s(dev, -2, 2, -2, 2);
@@ -2378,6 +2435,7 @@ int main() {
     test_appearance(*dev);
     test_shadows(*dev);
     test_shadows_empty_scene(*dev);
+    test_lighting_presets(*dev);
     test_bloom(*dev);
     test_particles(*dev);
     test_glb_effects(*dev);
