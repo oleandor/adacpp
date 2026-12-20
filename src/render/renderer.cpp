@@ -27,7 +27,7 @@ constexpr uint32_t kSegmentOpen = 1u << 2;      // internal: a segment state fla
 constexpr uint32_t kPoints = 1u << 10;          // internal: a points instance, for vs_wide
 constexpr uint32_t kDashed = 1u << 13;          // internal: a dashed lines instance (material.y dash, .z gap)
 constexpr size_t kInstanceBytes = 144;          // WGSL `Instance`
-constexpr size_t kFrameBytes = 832;             // WGSL `Frame`
+constexpr size_t kFrameBytes = 848;             // WGSL `Frame` (832 + the trailing `appearance` field)
 constexpr size_t kRampBytes = 48;               // WGSL `Ramp`
 constexpr size_t kRampSlots = 256;              // slot 0 = none, then Renderer::kMaxEmissiveRamps
 constexpr uint32_t kFxLinear = 1u, kFxIbl = 2u; // WGSL FX_* flags
@@ -1196,6 +1196,7 @@ struct Renderer::Impl {
     // Realistic visuals (effects.h, effects_gpu.h).
     PostSettings post;
     EnvironmentDesc env;
+    AppearanceDesc appearance;
     double time = 0.0;
     std::vector<std::unique_ptr<PointLightDesc>> lights;
     std::vector<std::unique_ptr<EmissiveRampDesc>> ramps; // id = slot - 1
@@ -2269,9 +2270,20 @@ struct Renderer::Impl {
         frame[17] = cam[1];
         frame[18] = cam[2];
         frame[19] = ortho ? 0.0f : 1.0f;
-        frame[20] = fwd[0];
-        frame[21] = fwd[1];
-        frame[22] = fwd[2];
+        // Realistic mode lights from a fixed world-space sun (the SAME direction the ocean's own sun-glitter
+        // term and sky environment use, fx::ocean_sun_direction(), so the model and the sea are lit as one
+        // scene) instead of the camera-tracking headlight every other mode uses. `l = -frame.light_dir.xyz`
+        // is the shader's "direction to the light", so this is the sun direction negated.
+        if (appearance.realistic) {
+            const auto sun = fx::ocean_sun_direction();
+            frame[20] = -sun[0];
+            frame[21] = -sun[1];
+            frame[22] = -sun[2];
+        } else {
+            frame[20] = fwd[0];
+            frame[21] = fwd[1];
+            frame[22] = fwd[2];
+        }
         frame[24] = ambient;
         frame[25] = diffuse;
         frame[26] = pick ? 1.0f : float(std::max(target_w, 1u));
@@ -2284,6 +2296,13 @@ struct Renderer::Impl {
         std::copy(clip_planes.begin(), clip_planes.end(), frame + 32);
         std::copy(cap_color, cap_color + 4, frame + 56);
         write_effects(frame + 60);
+        // Appearance (effects.h AppearanceDesc), appended after `lights` -- see shaders.h's Frame struct
+        // comment for why this is safe for the other Frame struct copies (ocean_shaders.h) bound to the
+        // same buffer.
+        frame[208] = appearance.weathering_strength;
+        frame[209] = appearance.jitter_strength;
+        frame[210] = appearance.waterline_z;
+        frame[211] = appearance.realistic ? 1.0f : 0.0f;
         wgpuQueueWriteBuffer(queue, buf, 0, frame, sizeof(frame));
     }
 
@@ -3762,6 +3781,14 @@ void Renderer::set_environment(const EnvironmentDesc &env) {
 
 const EnvironmentDesc &Renderer::environment() const {
     return impl_->env;
+}
+
+void Renderer::set_appearance(const AppearanceDesc &appearance) {
+    impl_->appearance = sanitize_appearance(appearance);
+}
+
+const AppearanceDesc &Renderer::appearance() const {
+    return impl_->appearance;
 }
 
 void Renderer::set_environment_map(const float *rgb, uint32_t width, uint32_t height) {

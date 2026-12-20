@@ -1959,6 +1959,75 @@ void test_environment(NativeDevice &dev) {
     CHECK(s.shows(0, 0, 0, 0, 0, 0));
 }
 
+// Realistic "Visualize" shading (effects.h AppearanceDesc): a world-space sun, per-instance jitter, and
+// waterline weathering -- all pure functions of instance/world position, never of frame count or wall-clock
+// time, and all a no-op with `realistic` off (today's engineering look, unchanged).
+void test_appearance(NativeDevice &dev) {
+    Stage s(dev, -4, 4, -4, 4);
+    // Two identical, non-overlapping lit plates (same colour, same material, facing the camera the same
+    // way) at different world z: one 5 m above a z = 0 waterline, one 5 m below it. Only the weathering
+    // term can tell them apart.
+    const uint32_t above = add_rect(s.r, -3, -3, -1, -1, 5, {0.6f, 0.6f, 0.6f, 1}, 0);
+    const uint32_t below = add_rect(s.r, 1, 1, 3, 3, -5, {0.6f, 0.6f, 0.6f, 1}, 0);
+    for (uint32_t id : {above, below}) {
+        InstanceDesc d = s.r.instance_desc(id);
+        d.metalness = 0.0f;
+        d.roughness = 0.5f;
+        s.r.set_instance(id, d);
+    }
+    s.r.set_lighting(0.6f, 1.0f);
+
+    // Off (the default): both plates shade identically.
+    s.draw();
+    const auto plain_above = s.at(-2, -2);
+    const auto plain_below = s.at(2, 2);
+    CHECK(plain_above == plain_below);
+
+    // On, with weathering: the submerged plate is darker than the one in the air -- the only thing that
+    // differs between them is z versus `waterline_z`.
+    AppearanceDesc ap;
+    ap.realistic = true;
+    ap.jitter_strength = 0.0f; // isolate weathering: no per-instance jitter in this check
+    ap.weathering_strength = 1.0f;
+    ap.waterline_z = 0.0f;
+    s.r.set_appearance(ap);
+    s.draw();
+    const auto weathered_above = s.at(-2, -2);
+    const auto weathered_below = s.at(2, 2);
+    CHECK(weathered_below[1] < weathered_above[1] - 5); // visibly darker, not just rounding noise
+
+    // Determinism: the SAME settings redrawn give the SAME pixels -- every term above is a pure function
+    // of instance/world position, never time or frame count.
+    s.draw();
+    CHECK(s.at(-2, -2) == weathered_above);
+    CHECK(s.at(2, 2) == weathered_below);
+
+    // Off again: back to identical shading: the realistic terms left no residue once it is off.
+    AppearanceDesc off;
+    s.r.set_appearance(off);
+    s.draw();
+    CHECK(s.at(-2, -2) == plain_above);
+    CHECK(s.at(2, 2) == plain_below);
+
+    // Per-instance jitter: two more identical plates (same colour, material and z), jitter only. Different
+    // instances (so different bounding-sphere centres, the jitter seed) must not shade identically.
+    const uint32_t jitter_a = add_rect(s.r, -3, 1, -1, 3, 0, {0.6f, 0.6f, 0.6f, 1}, 0);
+    const uint32_t jitter_b = add_rect(s.r, 1, -3, 3, -1, 0, {0.6f, 0.6f, 0.6f, 1}, 0);
+    for (uint32_t id : {jitter_a, jitter_b}) {
+        InstanceDesc d = s.r.instance_desc(id);
+        d.metalness = 0.0f;
+        d.roughness = 0.5f;
+        s.r.set_instance(id, d);
+    }
+    ap.weathering_strength = 0.0f; // isolate jitter
+    ap.jitter_strength = 1.0f;
+    s.r.set_appearance(ap);
+    s.draw();
+    const auto ja = s.at(-2, 2);
+    const auto jb = s.at(2, -2);
+    CHECK(ja != jb); // different instances, different jitter
+}
+
 // Bloom: a small bright square glows onto the background around it, only with bloom on.
 void test_bloom(NativeDevice &dev) {
     Stage s(dev, -2, 2, -2, 2);
@@ -2237,6 +2306,7 @@ int main() {
     test_emissive(*dev);
     test_point_lights(*dev);
     test_environment(*dev);
+    test_appearance(*dev);
     test_bloom(*dev);
     test_particles(*dev);
     test_glb_effects(*dev);

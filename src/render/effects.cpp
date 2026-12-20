@@ -36,6 +36,15 @@ EmitterDesc smoke_emitter(const std::array<float, 3> &origin) {
     return e;
 }
 
+AppearanceDesc sanitize_appearance(const AppearanceDesc &desc) {
+    AppearanceDesc out = desc;
+    out.jitter_strength = std::clamp(out.jitter_strength, 0.0f, 1.0f);
+    out.weathering_strength = std::clamp(out.weathering_strength, 0.0f, 1.0f);
+    if (!std::isfinite(out.waterline_z))
+        out.waterline_z = 0.0f;
+    return out;
+}
+
 namespace fx {
 
 namespace {

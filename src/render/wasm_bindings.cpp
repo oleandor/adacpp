@@ -328,6 +328,10 @@ public:
     void set_ocean(emscripten::val settings) {
         renderer_->set_ocean(ocean_from_json(to_json(settings)));
     }
+    // {realistic, jitterStrength, weatheringStrength, waterlineZ}; sanitized (fx::sanitize_appearance).
+    void set_appearance(emscripten::val settings) {
+        renderer_->set_appearance(appearance_from_json(to_json(settings)));
+    }
     // The clock of every effect (seconds); animating(): whether the page should keep drawing frames.
     void set_time(double seconds) {
         renderer_->set_time(seconds);
@@ -894,6 +898,7 @@ EMSCRIPTEN_BINDINGS(adacpp_render) {
         .function("setEnvironmentMap", &WebRenderer::set_environment_map)
         .function("resetEnvironmentMap", &WebRenderer::reset_environment_map)
         .function("setOcean", &WebRenderer::set_ocean)
+        .function("setAppearance", &WebRenderer::set_appearance)
         .function("setTime", &WebRenderer::set_time)
         .function("animating", &WebRenderer::animating)
         .function("addPointLight", &WebRenderer::add_point_light)

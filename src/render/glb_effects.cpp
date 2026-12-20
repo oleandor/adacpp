@@ -388,6 +388,17 @@ OceanDesc ocean_from_json(const std::string &text) {
     });
 }
 
+AppearanceDesc appearance_from_json(const std::string &text) {
+    return from_json(text, [](const json &o) {
+        AppearanceDesc d;
+        d.realistic = flag(o, "realistic", true); // alone, nothing is switched on unless asked for
+        d.jitter_strength = num(o, "jitterStrength", d.jitter_strength);
+        d.weathering_strength = num(o, "weatheringStrength", d.weathering_strength);
+        d.waterline_z = num(o, "waterlineZ", d.waterline_z);
+        return sanitize_appearance(d);
+    });
+}
+
 void remove_effects(Renderer &renderer, const EffectHandles &h) {
     auto quietly = [](auto &&f) {
         try {

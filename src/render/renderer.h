@@ -330,6 +330,11 @@ public:
     // Image-based lighting.
     void set_environment(const EnvironmentDesc &env);
     const EnvironmentDesc &environment() const;
+    // "Realistic" shading mode (effects.h AppearanceDesc): a world-space sun instead of the camera
+    // headlight, per-instance jitter, and waterline/underside weathering. Sanitized first (fx::
+    // sanitize_appearance). Off by default; drawing is exactly as before until this is used.
+    void set_appearance(const AppearanceDesc &appearance);
+    const AppearanceDesc &appearance() const;
     // The environment image: `width` x `height` linear RGB floats (3 per texel), equirectangular, row 0 at the
     // zenith. Resampled to the renderer's own size. reset_environment_map() goes back to the procedural studio.
     void set_environment_map(const float *rgb, uint32_t width, uint32_t height);

@@ -57,6 +57,34 @@ struct EnvironmentDesc {
     std::array<float, 3> up{0, 0, 1};
 };
 
+// "Realistic" shading mode (Phase 3 "Visualize"): off by default, drawing exactly as before. On, the main
+// shading (shaders.h fs_main) does three things an engineering view never needs: lights painted-steel
+// surfaces from a fixed world-space sun (fx::ocean_sun_direction(), the SAME direction the ocean's own
+// sun-glitter term and sky environment use, so a model and its sea are always lit consistently) instead of
+// the camera-tracking headlight; perturbs each instance's colour value and roughness by a small amount of
+// noise seeded by the instance's own (stable, already-present) world-space bounding-sphere centre, so a
+// run of identical-looking parts does not read as flat CAD plastic; and darkens and roughens a surface
+// toward `waterline_z` and on downward-facing undersides, with faint vertical streaks, as paint actually
+// weathers at a waterline. Every term is a pure function of the instance/world position and `waterline_z`
+// -- nothing here depends on frame count or wall-clock time, so a re-rendered frame is bit-for-bit the same
+// (see test_appearance_scene.cpp's determinism test).
+struct AppearanceDesc {
+    bool realistic = false;
+    // 0..1: how far an instance's colour value and roughness drift from their authored ones, seeded by the
+    // instance. 0 = no jitter (every like part looks identical, the CAD-clean look).
+    float jitter_strength = 0.12f;
+    // 0..1: how strongly the waterline/underside/streak terms darken and roughen a surface. 0 = no
+    // weathering (a uniform, freshly-painted look everywhere).
+    float weathering_strength = 0.35f;
+    // World z the weathering term treats as the waterline (typically the ocean's own level_z while it is
+    // on; 0 with it off).
+    float waterline_z = 0.0f;
+};
+
+// Clamps every field to a valid, stable range (jitter/weathering strength to 0..1); pure data validation,
+// no GPU. Renderer::set_appearance applies it.
+AppearanceDesc sanitize_appearance(const AppearanceDesc &desc);
+
 // Quality tier for the ocean's FFT simulation: how many cascades (octaves of the Tessendorf spectrum,
 // each a finer patch of the sea) are simulated and at what resolution. Low is the default: cheap enough
 // for an integrated GPU; High matches a capable discrete GPU.

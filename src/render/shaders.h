@@ -43,6 +43,12 @@ struct Frame {
     fx_info: vec4<u32>, // x: point lights, y: FX_* flags, z: 1 when any emissive ramp is in use
     env_rot: array<vec4<f32>, 3>, // rows: world -> environment frame (+y up)
     lights: array<Light, 16>,
+    // Realistic-shading mode (effects.h AppearanceDesc), appended after `lights` so every other
+    // Frame struct bound to this same buffer (ocean_shaders.h's own copies, shorter prefixes of it)
+    // needs no change: x = weathering strength (0 = off), y = per-instance jitter strength, z = the
+    // waterline world z the weathering term measures distance from, w = 1.0 when realistic shading
+    // is on (else the fragment shader's lighting is the plain headlight/ambient look, unchanged).
+    appearance: vec4<f32>,
 };
 
 struct Light {
@@ -168,6 +174,9 @@ struct VOut {
     @location(5) dist: f32, // lines: distance along the line
     @location(6) @interpolate(flat) tint: vec4<f32>, // FLAG_COLORS_SRGB: the instance's colour
     @location(7) @interpolate(flat) emissive: vec3<f32>, // linear light added after the lighting
+    // The instance's own (stable, already-computed) world-space bounding-sphere centre: realistic mode's
+    // per-instance jitter seed (frame.appearance.y), so a run of identical parts does not jitter identically.
+    @location(8) @interpolate(flat) seed: vec3<f32>,
 };
 
 struct PickVOut {
@@ -253,6 +262,7 @@ fn shade_vertex_at(inst: Instance, vi: u32, seg: i32, wp: vec4<f32>, clip_pos: v
     out.tint = inst.color;
     out.material = material;
     out.dist = vtx[vi * 6u + 3u];
+    out.seed = inst.bounds.xyz;
     return out;
 }
 
@@ -856,6 +866,49 @@ fn ibl(n: vec3<f32>, v: vec3<f32>, diffuse: vec3<f32>, f0: vec3<f32>, rough: f32
     return c * frame.fx.y;
 }
 
+// A cheap deterministic hash in 0..1, pure in `p`: the realistic-mode jitter and streak terms below are
+// functions of world/instance position alone (never time or frame count), so a re-rendered frame is
+// bit-for-bit the same.
+fn hash3(p: vec3<f32>) -> f32 {
+    return fract(sin(dot(p, vec3<f32>(12.9898, 78.233, 37.719))) * 43758.5453123);
+}
+
+// Realistic mode's "not perfect" terms (effects.h AppearanceDesc), applied to a surface's base colour and
+// roughness before lighting: `seed` (the instance's own stable bounding-sphere centre) gives every
+// instance its own small, fixed colour-value/roughness jitter, so a run of identical parts does not read
+// as flat CAD plastic; `world`/`n` give a waterline/underside weathering term (darker and rougher toward
+// `frame.appearance.z`, on downward-facing undersides, and in faint vertical streaks) -- as paint actually
+// weathers at a waterline. Returns (weathered rgb, weathered roughness). A no-op (returns the inputs
+// unchanged) with `frame.appearance.w` (the realistic-mode flag) off.
+fn realistic_surface(seed: vec3<f32>, world: vec3<f32>, n: vec3<f32>, rgb_in: vec3<f32>, rough_in: f32) -> vec4<f32> {
+    if (frame.appearance.w < 0.5) {
+        return vec4<f32>(rgb_in, rough_in);
+    }
+    let jitter_strength = frame.appearance.y;
+    let h1 = hash3(seed);
+    let h2 = hash3(seed + vec3<f32>(7.0, 0.0, 0.0));
+    let value_jitter = 1.0 + (h1 - 0.5) * 0.3 * jitter_strength;
+    let rough_jitter = (h2 - 0.5) * 0.2 * jitter_strength;
+    var rgb = rgb_in * value_jitter;
+    var rough = clamp(rough_in + rough_jitter, 0.0, 1.0);
+
+    let weathering_strength = frame.appearance.x;
+    if (weathering_strength > 0.0) {
+        let depth_below = frame.appearance.z - world.z; // positive below the waterline
+        let below_water = clamp(depth_below / 3.0, 0.0, 1.0); // ramps in over ~3 m under it
+        let near_water = exp(-abs(depth_below) * 0.3); // peaks right at it either side
+        let underside = clamp(-n.z, 0.0, 1.0); // a downward-facing surface
+        // Faint vertical streaks: a low-frequency wave of world xy, per-instance phase-shifted by `seed` so
+        // neighbouring identical parts do not streak in lockstep.
+        let streak = 0.5 + 0.5 * sin(world.x * 0.7 + world.y * 1.3 + h1 * 6.2831853);
+        let weather =
+            clamp(below_water * 0.6 + near_water * 0.4 + underside * 0.5 + streak * 0.15, 0.0, 1.0) * weathering_strength;
+        rgb = rgb * (1.0 - weather * 0.5);
+        rough = clamp(rough + weather * 0.3, 0.0, 1.0);
+    }
+    return vec4<f32>(rgb, rough);
+}
+
 @fragment
 fn fs_main(in: VOut) -> @location(0) vec4<f32> {
     // Derivatives first, in uniform control flow: the flat normal for geometry without normals.
@@ -888,7 +941,9 @@ fn fs_main(in: VOut) -> @location(0) vec4<f32> {
         }
         let l = -frame.light_dir.xyz;
         let metal = clamp(in.material.x, 0.0, 1.0);
-        let rough = clamp(in.material.y, 0.0525, 1.0);
+        let weathered = realistic_surface(in.seed, in.world, n, rgb, clamp(in.material.y, 0.0525, 1.0));
+        rgb = weathered.rgb;
+        let rough = weathered.w;
         let diffuse = rgb * (1.0 - metal);
         let specular = in.material.z > 0.5;
         let f0 = mix(vec3<f32>(0.04), rgb, metal);
