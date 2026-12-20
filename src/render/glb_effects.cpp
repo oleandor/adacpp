@@ -395,6 +395,8 @@ AppearanceDesc appearance_from_json(const std::string &text) {
         d.jitter_strength = num(o, "jitterStrength", d.jitter_strength);
         d.weathering_strength = num(o, "weatheringStrength", d.weathering_strength);
         d.waterline_z = num(o, "waterlineZ", d.waterline_z);
+        d.shadows = flag(o, "shadows", d.shadows);
+        d.high_quality_shadows = flag(o, "highQualityShadows", d.high_quality_shadows);
         return sanitize_appearance(d);
     });
 }

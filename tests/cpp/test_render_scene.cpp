@@ -2155,6 +2155,12 @@ void test_glb_effects(NativeDevice &dev) {
     CHECK(e.blend == ParticleBlend::Alpha && e.rate == 3.0f);
     CHECK(!post_from_json("{}").hdr);
     CHECK(post_from_json(R"({"hdr":true,"toneMapping":"neutral"})").tone_mapping == ToneMapping::Neutral);
+    // shadows/highQualityShadows: on by default (AppearanceDesc's own default), explicitly overridable --
+    // found live missing from this mapping (a dev console setAppearance({shadows: false}) silently did
+    // nothing, since the field never reached AppearanceDesc at all).
+    CHECK(appearance_from_json(R"({"realistic":true})").shadows);
+    CHECK(!appearance_from_json(R"({"realistic":true,"shadows":false})").shadows);
+    CHECK(appearance_from_json(R"({"realistic":true,"highQualityShadows":true})").high_quality_shadows);
     bool threw = false;
     try {
         emitter_from_json(R"({"blend":"sideways"})");

@@ -1,2 +1,9 @@
 # Vendored patches are applied with patch(1) on LF sources: never convert their line endings.
 cmake/patches/** -text
+
+# Shell scripts run inside a Linux container (tools/build_render_wasm.sh's own emscripten/emsdk image,
+# bosun/WSL docker): a Windows checkout with core.autocrlf=true (a common default) otherwise checks these
+# out with CRLF line endings, which bash on Linux cannot parse (`set -euo pipefail` fails with "pipefail:
+# invalid option name", the trailing \r silently attached to the last token of the line) -- found live,
+# the hard way, rebuilding the wasm module from a Windows machine.
+*.sh text eol=lf

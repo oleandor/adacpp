@@ -3731,9 +3731,15 @@ struct Renderer::Impl {
                             reflection);
             // It just changed bind groups 1 / 2 / 3 behind the Drawer's back: make it rebind (as
             // draw_quads() / draw_particles() already do below) instead of trusting its "nothing changed"
-            // cache (the Drawer never reads group 3 itself; only the ocean's own pipeline layout does).
+            // cache. Group 3 now matters to every MainPipe pipeline too (shaders.h's shadow sampling,
+            // Shadows): the ocean's own pipeline layout binds its reflection texture/sampler there
+            // instead, so it must be set back to shadow_bind explicitly, or the next opaque/blended draw
+            // reusing the shared pipeline_layout finds the wrong bind group at that index (a WebGPU
+            // validation error, found live: every draw after the ocean surface failed and the whole frame
+            // came out black whenever the ocean was on).
             d.bound = nullptr;
             d.bound_geom = nullptr;
+            wgpuRenderPassEncoderSetBindGroup(pass, 3, shadow_bind.get(), 0, nullptr);
         }
         d.blended(nullptr, list_in_view);
         const bool drew_particles = draw_particles(pass, st);
@@ -3830,8 +3836,10 @@ struct Renderer::Impl {
         if (ocean_sys->enabled()) {
             ocean_sys->draw(pass, frame_bind_late.get(), environment->bind(), scene_format(), depth_format,
                             kSampleCount, reflection);
+            // Same group-3 rebind as encode_cpu_culled's own "late" draw -- see its comment.
             late.bound = nullptr;
             late.bound_geom = nullptr;
+            wgpuRenderPassEncoderSetBindGroup(pass, 3, shadow_bind.get(), 0, nullptr);
         }
         late.blended(args_late_buf.get(), &in_view_scratch);
         if (draw_particles(pass, st)) {
