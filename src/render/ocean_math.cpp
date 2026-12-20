@@ -199,10 +199,16 @@ EnvImage sky_environment(float sun_elevation, float sun_azimuth, float haze, uin
                 for (int k = 0; k < 3; ++k)
                     c[k] = horizon[k] * (1.0f - t) + sea[k] * t;
             }
+            // The sun disk's own angular size at this texture's resolution (512x256 equirect, ~0.7 deg a
+            // texel): tight enough that it still reads as a small bright point rather than a blown-out
+            // patch, but not so tight it falls between texels as the camera turns. Previously 2000/32 with
+            // much larger multipliers put the still-overexposed (> 1.0 before tonemapping) radius at about
+            // 4.5 deg for the disk and 17 deg for the glow -- a blown-out patch many times the real sun's
+            // own ~0.5 deg, not a point; these numbers bring that down to roughly 2 and 5-6 deg.
             const float cang = d[0] * sun_dir[0] + d[1] * sun_dir[1] + d[2] * sun_dir[2];
-            const float disk = std::pow(std::clamp(cang, 0.0f, 1.0f), 2000.0f);
-            const float glow = std::pow(std::clamp(cang, 0.0f, 1.0f), 32.0f) * 0.5f;
-            const float s = sun_strength * (disk * 50.0f + glow) * std::max(sun_dir[1] + 0.05f, 0.0f);
+            const float disk = std::pow(std::clamp(cang, 0.0f, 1.0f), 6000.0f);
+            const float glow = std::pow(std::clamp(cang, 0.0f, 1.0f), 180.0f) * 0.28f;
+            const float s = sun_strength * (disk * 16.0f + glow) * std::max(sun_dir[1] + 0.05f, 0.0f);
             c[0] += s;
             c[1] += s * 0.92f;
             c[2] += s * 0.80f;
