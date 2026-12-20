@@ -404,6 +404,15 @@ struct DeviceCache {
     PipelineLayoutRef pipeline_layout;
     ShaderModuleRef shader;
 
+    // Sun shadows (effects.h AppearanceDesc::shadows, shaders.h's group 3 / vs_shadow): group 3 (shadowU
+    // uniform, 3 cascades' own depth textures, a comparison sampler) added to every MainPipe pipeline's own
+    // layout -- never read by vs_shadow itself, so the depth-only cast pipeline gets its own, smaller
+    // layout (shadow_cast_pipeline_layout, groups 0+1 only) instead of needing a dummy group 3 bound for a
+    // pass that samples none of it.
+    BindGroupLayoutRef shadow_layout;
+    PipelineLayoutRef shadow_cast_pipeline_layout;
+    RenderPipelineRef shadow_cast_pipe;
+
     BindGroupLayoutRef sprite_frame_layout, sprite_texture_layout;
     PipelineLayoutRef sprite_pipeline_layout;
     SamplerRef sprite_sampler, nearest_sampler;
@@ -489,12 +498,47 @@ struct DeviceCache {
         ed.entries = ee;
         env_layout.reset(wgpuDeviceCreateBindGroupLayout(device, &ed));
 
-        WGPUBindGroupLayout layouts[3] = {frame_layout.get(), geom_layout.get(), env_layout.get()};
+        // Group 3: sun shadows (shaders.h ShadowU + 3 cascades' own depth textures + a comparison sampler),
+        // every MainPipe pipeline's own layout (shaders.h's shadow_factor() is called from fs_main alone,
+        // but the layout is shared by every pipeline built from `pipeline_layout` below, so the group must
+        // satisfy all of them even where the shader itself never samples it, e.g. the line/point pipelines).
+        WGPUBindGroupLayoutEntry se[5] = {WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT, WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT,
+                                          WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT, WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT,
+                                          WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT};
+        se[0].binding = 0;
+        se[0].visibility = WGPUShaderStage_Fragment;
+        se[0].buffer.type = WGPUBufferBindingType_Uniform;
+        for (uint32_t i = 1; i <= 3; ++i) {
+            se[i].binding = i;
+            se[i].visibility = WGPUShaderStage_Fragment;
+            se[i].texture.sampleType = WGPUTextureSampleType_Depth;
+            se[i].texture.viewDimension = WGPUTextureViewDimension_2D;
+        }
+        se[4].binding = 4;
+        se[4].visibility = WGPUShaderStage_Fragment;
+        se[4].sampler.type = WGPUSamplerBindingType_Comparison;
+        WGPUBindGroupLayoutDescriptor shd = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
+        shd.label = sv("adacpp.shadow_layout");
+        shd.entryCount = 5;
+        shd.entries = se;
+        shadow_layout.reset(wgpuDeviceCreateBindGroupLayout(device, &shd));
+
+        WGPUBindGroupLayout layouts[4] = {frame_layout.get(), geom_layout.get(), env_layout.get(),
+                                          shadow_layout.get()};
         WGPUPipelineLayoutDescriptor pd = WGPU_PIPELINE_LAYOUT_DESCRIPTOR_INIT;
         pd.label = sv("adacpp.pipeline_layout");
-        pd.bindGroupLayoutCount = 3;
+        pd.bindGroupLayoutCount = 4;
         pd.bindGroupLayouts = layouts;
         pipeline_layout.reset(wgpuDeviceCreatePipelineLayout(device, &pd));
+
+        // The shadow cast pass's own, smaller layout (frame + geometry only: vs_shadow reads neither the
+        // environment nor its own output).
+        WGPUBindGroupLayout cast_layouts[2] = {frame_layout.get(), geom_layout.get()};
+        WGPUPipelineLayoutDescriptor cpd = WGPU_PIPELINE_LAYOUT_DESCRIPTOR_INIT;
+        cpd.label = sv("adacpp.shadow_cast_pipeline_layout");
+        cpd.bindGroupLayoutCount = 2;
+        cpd.bindGroupLayouts = cast_layouts;
+        shadow_cast_pipeline_layout.reset(wgpuDeviceCreatePipelineLayout(device, &cpd));
 
         std::string shader_source = kShaderWGSL;
         const std::string token = "{{CLUSTER_VERTS}}";
@@ -795,6 +839,37 @@ struct DeviceCache {
         return raw;
     }
 
+    // The sun shadow cast pass's one pipeline (vs_shadow, no fragment stage, depth only): every opaque
+    // caster drawn the same way regardless of its own main-pass pipeline (double/single-sided, its own
+    // depth-offset back/front bias, blended) -- a cast pass only ever needs where the geometry IS, not how
+    // the main pass shades it. No culling (WGPUCullMode_None): a thin tubular's own back face must still
+    // cast, the same reason the reflection pass draws every instance double-sided (see its own comment).
+    // Not reversed-Z (shaders.h's own note on why): `LessEqual` against a plain 0 = near, 1 = far depth.
+    WGPURenderPipeline get_shadow_cast() {
+        std::lock_guard<std::mutex> lock(mu);
+        if (shadow_cast_pipe)
+            return shadow_cast_pipe.get();
+        WGPUDepthStencilState ds = WGPU_DEPTH_STENCIL_STATE_INIT;
+        ds.format = kDepthFormat;
+        ds.depthWriteEnabled = WGPUOptionalBool_True;
+        ds.depthCompare = WGPUCompareFunction_LessEqual;
+
+        WGPURenderPipelineDescriptor d = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;
+        d.label = sv("adacpp.shadow_cast");
+        d.layout = shadow_cast_pipeline_layout.get();
+        d.vertex.module = shader.get();
+        d.vertex.entryPoint = sv("vs_shadow");
+        d.primitive.topology = WGPUPrimitiveTopology_TriangleList;
+        d.primitive.frontFace = WGPUFrontFace_CCW;
+        d.primitive.cullMode = WGPUCullMode_None;
+        d.depthStencil = &ds;
+        d.multisample.count = 1;
+        d.multisample.mask = 0xFFFFFFFFu;
+        d.fragment = nullptr;
+        shadow_cast_pipe.reset(wgpuDeviceCreateRenderPipeline(device, &d));
+        return shadow_cast_pipe.get();
+    }
+
     WGPUSampler get_nearest_sampler() {
         std::lock_guard<std::mutex> lock(mu);
         if (!nearest_sampler) {
@@ -1068,6 +1143,9 @@ struct Renderer::Impl {
         // parallel to vis_draw_base/vis_count above, never touched by the main camera's own cull(), so the
         // reflection's mirrored-camera cull never clobbers what the main pass is about to draw with.
         uint32_t refl_vis_draw_base = 0, refl_vis_count = 0;
+        // The shadow pass's own compacted visible-cluster range (encode_shadow_pass): parallel to the two
+        // above, recomputed fresh for each cascade in turn (never touched by the main or reflection cull).
+        uint32_t shadow_vis_draw_base = 0, shadow_vis_count = 0;
     };
 
     struct Texture {
@@ -1152,6 +1230,30 @@ struct Renderer::Impl {
     size_t visible_cap_reflect = 0;
     BindGroupRef frame_bind_reflect;
     std::vector<uint32_t> visible_reflect;
+
+    // Sun shadows (effects.h AppearanceDesc::shadows, encode_shadow_pass): kShadowCascades depth-only maps,
+    // cast from the sun's own orthographic projection fitted to a slice of the main camera's view frustum,
+    // and the group-3 uniform/bind group every MainPipe pipeline samples them through (shaders.h's
+    // ShadowU/shadow_factor). Each cascade gets its OWN frame buffer, visible-list buffer and bind group
+    // (not one reused across all three): all three cascades' writeBuffer calls happen on the CPU before
+    // their shared command encoder is ever submitted, so a single reused buffer would hold only the LAST
+    // cascade's data by the time any of the three render passes actually execute on the GPU -- found live,
+    // the hard way (every cascade silently drew nothing, because every cascade read cascade 2's own
+    // view_proj and visible list). The per-cap-pass buffers below (cap_frame_bufs) already use this same
+    // one-buffer-per-pass pattern for exactly this reason.
+    static constexpr uint32_t kShadowCascades = 3;
+    TextureRef shadow_tex[kShadowCascades];
+    TextureViewRef shadow_view[kShadowCascades];
+    uint32_t shadow_map_size = 0; // 0 = not yet built
+    BufferRef shadow_cast_frame_bufs[kShadowCascades];
+    BufferRef visible_shadow_bufs[kShadowCascades];
+    size_t visible_cap_shadow[kShadowCascades] = {};
+    BindGroupRef shadow_cast_frame_binds[kShadowCascades];
+    std::vector<uint32_t> visible_shadow;
+    BufferRef shadow_sample_buf; // group 3's ShadowU uniform
+    SamplerRef shadow_sampler;
+    BindGroupRef shadow_bind; // group 3, rebuilt only when the shadow textures themselves are (re)built
+    bool shadow_bind_dirty = true;
 
     std::vector<std::unique_ptr<Geometry>> geometries;
     std::vector<std::unique_ptr<Instance>> instances;
@@ -1800,6 +1902,27 @@ struct Renderer::Impl {
         reflect_resolve_view.reset(wgpuTextureCreateView(reflect_resolve_tex.get(), nullptr));
     }
 
+    // kShadowCascades square depth-only textures, `size` texels each (512 at the Low quality tier, 1024 at
+    // High -- effects.h AppearanceDesc::high_quality_shadows). A no-op once already built at this size;
+    // marks the group-3 sampling bind group for rebuild (it holds these texture VIEWS, which a resize
+    // replaces).
+    void ensure_shadow_targets(uint32_t size) {
+        if (size == shadow_map_size && shadow_tex[0])
+            return;
+        shadow_map_size = size;
+        WGPUTextureDescriptor d = WGPU_TEXTURE_DESCRIPTOR_INIT;
+        d.size = {size, size, 1};
+        d.sampleCount = 1;
+        d.usage = WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_TextureBinding;
+        d.format = kDepthFormat;
+        for (uint32_t i = 0; i < kShadowCascades; ++i) {
+            d.label = sv("adacpp.shadow_cascade");
+            shadow_tex[i].reset(wgpuDeviceCreateTexture(device, &d));
+            shadow_view[i].reset(wgpuTextureCreateView(shadow_tex[i].get(), nullptr));
+        }
+        shadow_bind_dirty = true;
+    }
+
     bool grow_buffer(BufferRef &buf, size_t &cap, size_t need, WGPUBufferUsage usage, const char *label) {
         if (need <= cap && buf)
             return false;
@@ -2415,6 +2538,11 @@ struct Renderer::Impl {
         if (segstate_dirty)
             upload_segstate();
         ensure_pick_targets(snap);
+        // The pick pipelines share `pipeline_layout` (group 3) with every MainPipe one; `pick()` is its own
+        // entry point, never going through render()'s own encode_shadow_pass, so group 3's bind group must
+        // be made valid here too -- a 1x1 dummy (shadows off) is enough when `render()` has never run yet.
+        if (!shadow_bind)
+            ensure_shadow_targets(1), ensure_shadow_sampling_objects();
 
         // Pick matrix: scale + shift clip space so the clicked pixel fills the 1x1 target.
         const float cx = 2.0f * (float(px) + 0.5f) / float(w) - 1.0f;
@@ -2465,6 +2593,11 @@ struct Renderer::Impl {
             WGPURenderPassEncoder pass = wgpuCommandEncoderBeginRenderPass(enc, &rp);
             wgpuRenderPassEncoderSetBindGroup(pass, 0, pick_frame_bind.get(), 0, nullptr);
             wgpuRenderPassEncoderSetBindGroup(pass, 2, environment->bind(), 0, nullptr);
+            // The pick pipelines share `pipeline_layout` (now 4 groups) with every MainPipe one, even though
+            // their own shader (vs_tri_pick/fs_pick) never samples group 3: WebGPU still requires a
+            // layout-compatible bind group at every index the PIPELINE's layout declares, not only the ones
+            // the specific shader entry point reads.
+            wgpuRenderPassEncoderSetBindGroup(pass, 3, shadow_bind.get(), 0, nullptr);
             return pass;
         };
         // The pickable triangles, with `single` / `both` for one-sided / double-sided instances.
@@ -2626,6 +2759,7 @@ struct Renderer::Impl {
         rp.depthStencilAttachment = &da;
         WGPURenderPassEncoder pass = wgpuCommandEncoderBeginRenderPass(enc, &rp);
         wgpuRenderPassEncoderSetBindGroup(pass, 2, environment->bind(), 0, nullptr);
+        wgpuRenderPassEncoderSetBindGroup(pass, 3, shadow_bind.get(), 0, nullptr);
         return pass;
     }
 
@@ -2659,6 +2793,7 @@ struct Renderer::Impl {
         rp.depthStencilAttachment = &da;
         WGPURenderPassEncoder pass = wgpuCommandEncoderBeginRenderPass(enc, &rp);
         wgpuRenderPassEncoderSetBindGroup(pass, 2, environment->bind(), 0, nullptr);
+        wgpuRenderPassEncoderSetBindGroup(pass, 3, shadow_bind.get(), 0, nullptr);
         return pass;
     }
 
@@ -2743,6 +2878,269 @@ struct Renderer::Impl {
         end_pass(pass);
 
         return detail::OceanReflection{reflect_resolve_view.get(), reflect_vp};
+    }
+
+    // Sun shadows (effects.h AppearanceDesc::shadows): kShadowCascades cascaded shadow maps, cast once per
+    // frame before the main (and reflection) colour pass(es) sample them through group 3 (shaders.h's
+    // shadow_factor). Casters: opaque triangle instances (order[0..tri_inst_count)), each cascade re-culled
+    // against its OWN orthographic frustum (never the main camera's own cull() output -- see
+    // Instance::shadow_vis_draw_base's comment). Always writes the group-3 sampling uniform, even when
+    // shadows are off: with `params.y` zeroed, shadow_factor() returns fully lit without ever reading the
+    // (then-1x1 dummy) textures -- the bind group itself must stay valid every frame regardless, since it
+    // is part of every MainPipe pipeline's own layout now.
+    void encode_shadow_pass(WGPUCommandEncoder enc, const Mat4 &main_view_proj) {
+        const bool on = appearance.realistic && appearance.shadows && tri_inst_count > 0;
+        ensure_shadow_targets(on ? (appearance.high_quality_shadows ? 1024u : 512u) : 1u);
+        ensure_shadow_sampling_objects();
+
+        constexpr size_t kShadowFloats = 3 * 16 + 4 + 4; // 3 cascade_vp mat4s + splits + params
+        float su[kShadowFloats] = {}; // zeroed: params.y (index 3*16+4+1 = 53) stays 0 -- "off"
+        if (!on) {
+            wgpuQueueWriteBuffer(queue, shadow_sample_buf.get(), 0, su, sizeof(su));
+            return;
+        }
+
+        // Near/far of the main camera's own projection, algebraically, from this renderer's reversed-Z
+        // convention (set_camera_gl): a symmetric PERSPECTIVE projection makes proj[10] = n/(f-n),
+        // proj[14] = nf/(f-n) (solved from ndc_z(n) = 1, ndc_z(f) = 0, ndc_z(d) = -proj[10] + proj[14]/d for
+        // a view-space distance d); an ORTHOGRAPHIC one (no perspective divide: ndc_z(d) = -proj[10]*d +
+        // proj[14], LINEAR in d) makes proj[10] = 1/(f-n), proj[14] = f/(f-n) instead -- same two equations,
+        // solved the same way, just without the `/d`. Both cases fall back to a generous fixed range if the
+        // matrix looks degenerate (proj[10] too small to divide by safely).
+        float n, f;
+        if (std::fabs(proj[10]) > 1e-6f) {
+            if (ortho) {
+                f = proj[14] / proj[10];
+                n = (proj[14] - 1.0f) / proj[10];
+            } else {
+                f = proj[14] / proj[10];
+                n = proj[14] / (1.0f + proj[10]);
+            }
+        } else {
+            n = 0.1f;
+            f = 500.0f;
+        }
+        n = std::max(n, 0.05f);
+        f = std::max(f, n + 1.0f);
+
+        // Practical split scheme (log/uniform blend, lambda 0.6), capped to where shadows actually matter
+        // for a single structure's own scale -- little is gained casting a cascade out past ~150 m.
+        const float shadow_far = std::min(f, std::max(n * 4.0f, 150.0f));
+        float splits[kShadowCascades];
+        for (uint32_t i = 0; i < kShadowCascades; ++i) {
+            const float t = float(i + 1) / float(kShadowCascades);
+            const float log_split = n * std::pow(shadow_far / n, t);
+            const float uni_split = n + (shadow_far - n) * t;
+            splits[i] = 0.6f * log_split + 0.4f * uni_split;
+        }
+
+        Mat4 inv_vp{};
+        if (!invert(main_view_proj, inv_vp))
+            return; // a degenerate camera matrix: nothing sensible to fit cascades to this frame
+        auto unproject = [&](float ndc_x, float ndc_y, float ndc_z) {
+            float r[4] = {0, 0, 0, 0};
+            const float v[4] = {ndc_x, ndc_y, ndc_z, 1.0f};
+            for (int row = 0; row < 4; ++row)
+                for (int col = 0; col < 4; ++col)
+                    r[row] += inv_vp[col * 4 + row] * v[col];
+            const float w = r[3];
+            return std::array<float, 3>{r[0] / w, r[1] / w, r[2] / w};
+        };
+
+        const auto sun = fx::ocean_sun_direction();
+        float light_fwd[3] = {-sun[0], -sun[1], -sun[2]}; // the direction the light travels
+        float up_ref[3] = {0, 0, 1};
+        if (std::fabs(light_fwd[0] * up_ref[0] + light_fwd[1] * up_ref[1] + light_fwd[2] * up_ref[2]) > 0.99f)
+            up_ref[0] = 0, up_ref[1] = 1, up_ref[2] = 0;
+        auto cross3 = [](const float a[3], const float b[3]) {
+            return std::array<float, 3>{a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]};
+        };
+        auto norm3 = [](std::array<float, 3> v) {
+            const float len = std::max(std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]), 1e-8f);
+            return std::array<float, 3>{v[0] / len, v[1] / len, v[2] / len};
+        };
+        const auto right = norm3(cross3(light_fwd, up_ref));
+        const auto up = norm3(cross3(right.data(), light_fwd));
+        auto dot3 = [](const float a[3], const float b[3]) { return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]; };
+
+        float prev_d = n;
+        float cascade0_texel = 0.0f; // the bias's own scale (shaders.h's normal-offset comment): cascade 0's
+                                     // own world-space texel size, widened geometrically per cascade there
+        for (uint32_t c = 0; c < kShadowCascades; ++c) {
+            const float near_d = prev_d, far_d = splits[c];
+            prev_d = far_d;
+            // ndc_z(d): linear for an orthographic main camera, the perspective-divide form otherwise (see
+            // the near/far derivation above for both).
+            const float ndc_near = ortho ? -proj[10] * near_d + proj[14] : -proj[10] + proj[14] / std::max(near_d, 0.01f);
+            const float ndc_far = ortho ? -proj[10] * far_d + proj[14] : -proj[10] + proj[14] / std::max(far_d, 0.01f);
+            std::array<std::array<float, 3>, 8> corners;
+            uint32_t k = 0;
+            for (float z : {ndc_near, ndc_far})
+                for (float x : {-1.0f, 1.0f})
+                    for (float y : {-1.0f, 1.0f})
+                        corners[k++] = unproject(x, y, z);
+            float center[3] = {0, 0, 0};
+            for (auto &cn : corners)
+                center[0] += cn[0] / 8.0f, center[1] += cn[1] / 8.0f, center[2] += cn[2] / 8.0f;
+            float radius = 1.0f;
+            for (auto &cn : corners) {
+                const float dx = cn[0] - center[0], dy = cn[1] - center[1], dz = cn[2] - center[2];
+                radius = std::max(radius, std::sqrt(dx * dx + dy * dy + dz * dz));
+            }
+            // Texel-snap `center`'s own position along the light's right/up axes (its depth along light_fwd
+            // needs no snapping): stabilises the cascade against shimmering as the camera moves, by keeping
+            // the shadow map's own texel grid fixed in light space rather than sliding continuously with it.
+            const float texel = (2.0f * radius) / float(shadow_map_size);
+            if (c == 0)
+                cascade0_texel = texel;
+            float lx = dot3(right.data(), center), ly = dot3(up.data(), center), lz = dot3(light_fwd, center);
+            lx = std::round(lx / texel) * texel;
+            ly = std::round(ly / texel) * texel;
+            const float center_s[3] = {
+                right[0] * lx + up[0] * ly + light_fwd[0] * lz,
+                right[1] * lx + up[1] * ly + light_fwd[1] * lz,
+                right[2] * lx + up[2] * ly + light_fwd[2] * lz,
+            };
+            const float eye[3] = {center_s[0] - light_fwd[0] * radius * 2.0f, center_s[1] - light_fwd[1] * radius * 2.0f,
+                                  center_s[2] - light_fwd[2] * radius * 2.0f};
+
+            // A look-at view (right/up/light_fwd are already an orthonormal basis) and a symmetric
+            // orthographic projection covering +-radius, NOT reversed-Z (shaders.h's own note on why).
+            Mat4 light_view{};
+            light_view[0] = right[0];
+            light_view[4] = right[1];
+            light_view[8] = right[2];
+            light_view[1] = up[0];
+            light_view[5] = up[1];
+            light_view[9] = up[2];
+            light_view[2] = -light_fwd[0];
+            light_view[6] = -light_fwd[1];
+            light_view[10] = -light_fwd[2];
+            light_view[12] = -dot3(right.data(), eye);
+            light_view[13] = -dot3(up.data(), eye);
+            light_view[14] = dot3(light_fwd, eye);
+            light_view[15] = 1.0f;
+            // View-space z is NEGATIVE in front of the camera (light_view's own row 2 is -light_fwd, the
+            // standard look-down-$-Z$ convention), so z_ndc(-near_p) = 0 and z_ndc(-far_p) = 1 solve to
+            // light_proj[10] = -1/(far_p-near_p) -- the positive form would put every real point's NDC z
+            // outside 0..1, failing cull()'s own frustum test for literally everything (found live: every
+            // cascade's own vis_cursor read 0 until this was fixed).
+            const float near_p = 0.01f, far_p = radius * 4.0f;
+            Mat4 light_proj{};
+            light_proj[0] = 1.0f / radius;
+            light_proj[5] = 1.0f / radius;
+            light_proj[10] = -1.0f / (far_p - near_p);
+            light_proj[14] = -near_p / (far_p - near_p);
+            light_proj[15] = 1.0f;
+            const Mat4 light_vp = mul(light_proj, light_view);
+            std::memcpy(su + c * 16, light_vp.data(), 64);
+            su[48 + c] = far_d; // splits.x/y/z: camera-distance far edge of this cascade
+
+            float cast_frame[kFrameBytes / 4] = {};
+            std::memcpy(cast_frame, light_vp.data(), 64);
+            wgpuQueueWriteBuffer(queue, shadow_cast_frame_bufs[c].get(), 0, cast_frame, sizeof(cast_frame));
+
+            // Sized BEFORE cull() ever writes into it (the same order the reflection pass's own parallel
+            // cull uses) -- found live: resizing AFTER the loop let the very first cull() call of the
+            // session write past an empty vector's end.
+            if (visible_shadow.size() < visible.size())
+                visible_shadow.resize(visible.size());
+            const bool saved_ortho = ortho;
+            ortho = true; // the light is always orthographic: cull()'s own cone test assumes a perspective one
+            uint32_t vis_cursor = 0;
+            RenderStats dummy_st{};
+            float light_cam[3] = {eye[0], eye[1], eye[2]};
+            for (uint32_t i = 0; i < tri_inst_count; ++i) {
+                Instance *inst = order[i];
+                inst->shadow_vis_count = 0;
+                if (!(inst->desc.flags & kHidden))
+                    cull(*inst, light_vp, light_cam, vis_cursor, dummy_st, visible_shadow, inst->shadow_vis_draw_base,
+                         inst->shadow_vis_count);
+            }
+            ortho = saved_ortho;
+            const bool rebind = grow_buffer(visible_shadow_bufs[c], visible_cap_shadow[c], visible_shadow.size() * 4,
+                                            WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst, "adacpp.visible_shadow");
+            if (vis_cursor > 0)
+                wgpuQueueWriteBuffer(queue, visible_shadow_bufs[c].get(), 0, visible_shadow.data(), size_t(vis_cursor) * 8);
+            if (rebind || !shadow_cast_frame_binds[c])
+                shadow_cast_frame_binds[c] = make_frame_bind(shadow_cast_frame_bufs[c].get(), visible_shadow_bufs[c].get(),
+                                                              "adacpp.shadow_cast_frame");
+
+            WGPURenderPassDepthStencilAttachment da = WGPU_RENDER_PASS_DEPTH_STENCIL_ATTACHMENT_INIT;
+            da.view = shadow_view[c].get();
+            da.depthLoadOp = WGPULoadOp_Clear;
+            da.depthStoreOp = WGPUStoreOp_Store;
+            da.depthClearValue = 1.0f; // the far plane: this pass is NOT reversed-Z
+            WGPURenderPassDescriptor rp = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
+            rp.label = sv("adacpp.shadow_cast");
+            rp.colorAttachmentCount = 0;
+            rp.depthStencilAttachment = &da;
+            WGPURenderPassEncoder pass = wgpuCommandEncoderBeginRenderPass(enc, &rp);
+            wgpuRenderPassEncoderSetPipeline(pass, cache->get_shadow_cast());
+            wgpuRenderPassEncoderSetBindGroup(pass, 0, shadow_cast_frame_binds[c].get(), 0, nullptr);
+            WGPUBindGroup bound_geom = nullptr;
+            for (uint32_t i = 0; i < tri_inst_count; ++i) {
+                Instance *inst = order[i];
+                if (inst->shadow_vis_count == 0)
+                    continue;
+                const Geometry &g = geometry(inst->geometry);
+                if (bound_geom != g.bind.get()) {
+                    wgpuRenderPassEncoderSetBindGroup(pass, 1, g.bind.get(), 0, nullptr);
+                    bound_geom = g.bind.get();
+                }
+                wgpuRenderPassEncoderDraw(pass, inst->shadow_vis_count * kClusterMaxTriangles * 3, 1,
+                                          inst->shadow_vis_draw_base * kClusterMaxTriangles * 3, 0);
+            }
+            end_pass(pass);
+        }
+
+        // params: x = cascade 0's own world-space texel size (the bias's own scale -- see shaders.h's
+        // normal-offset comment), y = enabled, z = the map's own size in texels, w unused.
+        su[52] = cascade0_texel;
+        su[53] = 1.0f;
+        su[54] = float(shadow_map_size);
+        su[55] = 0.0f;
+        wgpuQueueWriteBuffer(queue, shadow_sample_buf.get(), 0, su, sizeof(su));
+    }
+
+    void ensure_shadow_sampling_objects() {
+        if (!shadow_sample_buf)
+            shadow_sample_buf = make_buffer(sizeof(float) * (3 * 16 + 4 + 4), WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst,
+                                            "adacpp.shadow_sample");
+        for (uint32_t c = 0; c < kShadowCascades; ++c)
+            if (!shadow_cast_frame_bufs[c])
+                shadow_cast_frame_bufs[c] = make_buffer(kFrameBytes, WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst,
+                                                        "adacpp.shadow_cast_frame");
+        if (!shadow_sampler) {
+            WGPUSamplerDescriptor sd = WGPU_SAMPLER_DESCRIPTOR_INIT;
+            sd.label = sv("adacpp.shadow_sampler");
+            sd.addressModeU = WGPUAddressMode_ClampToEdge;
+            sd.addressModeV = WGPUAddressMode_ClampToEdge;
+            sd.magFilter = WGPUFilterMode_Linear;
+            sd.minFilter = WGPUFilterMode_Linear;
+            sd.compare = WGPUCompareFunction_LessEqual;
+            shadow_sampler.reset(wgpuDeviceCreateSampler(device, &sd));
+        }
+        if (shadow_bind_dirty || !shadow_bind) {
+            WGPUBindGroupEntry e[5] = {WGPU_BIND_GROUP_ENTRY_INIT, WGPU_BIND_GROUP_ENTRY_INIT, WGPU_BIND_GROUP_ENTRY_INIT,
+                                       WGPU_BIND_GROUP_ENTRY_INIT, WGPU_BIND_GROUP_ENTRY_INIT};
+            e[0].binding = 0;
+            e[0].buffer = shadow_sample_buf.get();
+            e[0].size = wgpuBufferGetSize(shadow_sample_buf.get());
+            for (uint32_t i = 0; i < kShadowCascades; ++i) {
+                e[1 + i].binding = 1 + i;
+                e[1 + i].textureView = shadow_view[i].get();
+            }
+            e[4].binding = 4;
+            e[4].sampler = shadow_sampler.get();
+            WGPUBindGroupDescriptor d = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
+            d.label = sv("adacpp.shadow_bind");
+            d.layout = cache->shadow_layout.get();
+            d.entryCount = 5;
+            d.entries = e;
+            shadow_bind.reset(wgpuDeviceCreateBindGroup(device, &d));
+            shadow_bind_dirty = false;
+        }
     }
 
     // Draws triangle instances (opaque or transparent) and/or line / point instances into `pass`.
@@ -3256,6 +3654,7 @@ struct Renderer::Impl {
         WGPUCommandEncoderDescriptor ed = WGPU_COMMAND_ENCODER_DESCRIPTOR_INIT;
         WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(device, &ed);
         ocean_sys->simulate(enc, time, {cam[0], cam[1], cam[2]});
+        encode_shadow_pass(enc, view_proj);
         const detail::OceanReflection reflection = encode_reflection_pass(enc);
         if (cull_occlusion && item_count > 0 && scene_triangles >= kOcclusionMinTriangles)
             encode_gpu_culled(enc, scene_target, view_proj, cam, st, reflection);

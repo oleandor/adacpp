@@ -2028,6 +2028,69 @@ void test_appearance(NativeDevice &dev) {
     CHECK(ja != jb); // different instances, different jitter
 }
 
+// Sun shadows (effects.h AppearanceDesc::shadows / renderer.cpp's cascaded shadow maps): a raised plate
+// casts a visible shadow onto a lower one, lands exactly where the renderer's own sun direction
+// (fx::ocean_sun_direction, the same one shadow_factor() lights from) says it must; off in engineering
+// mode (realistic off leaves no shadow, whatever AppearanceDesc::shadows itself says); an empty scene does
+// not crash.
+void test_shadows(NativeDevice &dev) {
+    Stage s(dev, -10, 10, -10, 10);
+    // A large flat lit receiver at z = 0, covering both the shadow's own landing point (the world origin,
+    // by construction below) and a reference point well clear of it.
+    const uint32_t receiver = add_rect(s.r, -9, -9, 9, 9, 0, {0.6f, 0.6f, 0.6f, 1}, 0);
+    InstanceDesc rd = s.r.instance_desc(receiver);
+    rd.metalness = 0.0f;
+    rd.roughness = 1.0f;
+    s.r.set_instance(receiver, rd);
+
+    // The caster's own horizontal offset so its shadow (a ray from the sun through the caster, hitting
+    // z = 0) lands exactly at the world origin: solving caster_xy + t * (-sun.xy) = 0 at t = h / sun.z
+    // (the light travels along -sun; it reaches z = 0 after t = h / sun.z since -sun.z * t = -h) gives
+    // caster_xy = h * sun.xy / sun.z.
+    const auto sun = fx::ocean_sun_direction();
+    const float h = 5.0f;
+    const float caster_x = h * sun[0] / sun[2];
+    const float caster_y = h * sun[1] / sun[2];
+    const uint32_t caster =
+        add_rect(s.r, caster_x - 1, caster_y - 1, caster_x + 1, caster_y + 1, h, {0.6f, 0.6f, 0.6f, 1}, 0);
+    InstanceDesc cd = s.r.instance_desc(caster);
+    cd.metalness = 0.0f;
+    cd.roughness = 1.0f;
+    s.r.set_instance(caster, cd);
+    s.r.set_lighting(0.3f, 1.2f);
+
+    AppearanceDesc ap;
+    ap.realistic = true;
+    ap.jitter_strength = 0.0f; // isolate the shadow term alone
+    ap.weathering_strength = 0.0f;
+    ap.shadows = true;
+    s.r.set_appearance(ap);
+    s.draw();
+    const auto shadowed = s.at(0, 0);  // the shadow's own landing point
+    const auto lit = s.at(6, -6);      // well clear of the caster and its shadow: normally lit
+    CHECK(lit[1] > shadowed[1] + 10);  // visibly darker in the shadow, not rounding noise
+
+    // Off in engineering mode: both points are flat, equally-angled plates under the SAME camera headlight
+    // (no sun, no shadow query at all) once realistic is off, whatever AppearanceDesc::shadows still says.
+    AppearanceDesc off;
+    off.shadows = true; // deliberately left on: realistic alone must be what turns the whole term off
+    s.r.set_appearance(off);
+    s.draw();
+    CHECK(s.at(0, 0) == s.at(6, -6));
+}
+
+// An empty scene (no instances at all) with realistic shading and shadows on must not crash: tri_inst_count
+// == 0 is exactly the case encode_shadow_pass's own "nothing to cast" gate exists for.
+void test_shadows_empty_scene(NativeDevice &dev) {
+    Stage s(dev, -5, 5, -5, 5);
+    AppearanceDesc ap;
+    ap.realistic = true;
+    ap.shadows = true;
+    s.r.set_appearance(ap);
+    s.draw();
+    CHECK(true);
+}
+
 // Bloom: a small bright square glows onto the background around it, only with bloom on.
 void test_bloom(NativeDevice &dev) {
     Stage s(dev, -2, 2, -2, 2);
@@ -2307,6 +2370,8 @@ int main() {
     test_point_lights(*dev);
     test_environment(*dev);
     test_appearance(*dev);
+    test_shadows(*dev);
+    test_shadows_empty_scene(*dev);
     test_bloom(*dev);
     test_particles(*dev);
     test_glb_effects(*dev);

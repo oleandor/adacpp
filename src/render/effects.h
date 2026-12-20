@@ -79,6 +79,19 @@ struct AppearanceDesc {
     // World z the weathering term treats as the waterline (typically the ocean's own level_z while it is
     // on; 0 with it off).
     float waterline_z = 0.0f;
+    // Sun shadows (cascaded shadow maps, renderer.cpp's Shadows): on while `realistic` is, in both quality
+    // tiers (a smaller map at `high_quality_shadows` false); never in engineering mode (shadows never built
+    // or sampled with `realistic` off, whatever this says). Casters: opaque triangle instances the MAIN
+    // camera's own cull already found visible (a known, documented simplification -- a caster entirely
+    // outside the main view does not shadow something inside it; fine for a bounded structure model, the
+    // one this is built for). Receivers: the opaque model (shaders.h fs_main) -- group 3 (the shadow
+    // sampling uniform/textures) is bound at the top of EVERY render pass that shares the main pipeline
+    // layout, including the ocean's own reflection pass, so the reflection pass's opaque draws end up
+    // shadowed too (free, since shadows are plain world-space data, not a second lighting pass). The ocean
+    // SURFACE's own shading does not sample them: it has no group-3 binding of its own (ocean_shaders.h
+    // would need a fifth bind group to add one; cheap to skip, not cheap to add).
+    bool shadows = true;
+    bool high_quality_shadows = false;
 };
 
 // Clamps every field to a valid, stable range (jitter/weathering strength to 0..1); pure data validation,

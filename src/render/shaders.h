@@ -320,6 +320,22 @@ fn vs_tri(@builtin(vertex_index) vid: u32) -> VOut {
     return out;
 }
 
+// Shadows (effects.h AppearanceDesc::shadows, renderer.cpp's Shadows): one cascade's depth-only cast pass,
+// bound exactly as vs_tri is (group 0's `frame.view_proj` is the cascade's own light-space matrix for this
+// draw, `visible` this pass's own compacted casters -- see Renderer::Impl::encode_shadow_pass) but with no
+// colour output at all: position only, the same tri_at()/vertex_world() every other triangle pipeline uses,
+// so a caster's geometry is exactly what vs_tri would draw, never a simplified stand-in.
+@vertex
+fn vs_shadow(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4<f32> {
+    let at = tri_at(vid);
+    if (at.x == NONE) {
+        return vec4<f32>(2.0, 2.0, 2.0, 1.0); // outside the clip volume: degenerate, drawn nowhere
+    }
+    let inst = instances[at.x];
+    let wp = vertex_world(inst, tri_corner(at, at.w));
+    return frame.view_proj * wp;
+}
+
 @vertex
 fn vs_tri_pick(@builtin(vertex_index) vid: u32) -> PickVOut {
     var out: PickVOut;
@@ -847,6 +863,85 @@ fn env_uv(d: vec3<f32>) -> vec2<f32> {
     return vec2<f32>(atan2(e.x, -e.z) / (2.0 * PI) + 0.5, acos(clamp(e.y, -1.0, 1.0)) / PI);
 }
 
+// Sun shadows (effects.h AppearanceDesc::shadows): up to 3 cascaded shadow maps, nearest first, cast by
+// Renderer::Impl::encode_shadow_pass (vs_shadow above) and sampled only here -- never by the ocean surface
+// or the reflection pass (effects.h's own note on why). Each cascade's own orthographic projection (not
+// reversed-Z: a plain 0 = near, 1 = far depth, `LessEqual` comparison, so "not farther than what is stored"
+// reads as lit) -- a convention kept apart from the main renderer's reversed-Z on purpose, so the bias math
+// below never has to remember which renderer's convention it is in.
+struct ShadowU {
+  cascade_vp: array<mat4x4<f32>, 3>,
+  // x/y/z: camera-distance far edge of cascades 0/1/2 (distance, not true view-space z -- a cheap, visually
+  // indistinguishable stand-in that needs no extra per-fragment data); w unused.
+  splits: vec4<f32>,
+  // x: cascade 0's own world-space texel size (for the normal-offset bias below; wider cascades scale it up
+  // geometrically); y: 1.0 when shadows are on, 0.0 off (engineering mode, or AppearanceDesc::shadows off);
+  // z: the map's own size in texels (PCF's own step); w: unused.
+  params: vec4<f32>,
+};
+@group(3) @binding(0) var<uniform> shadowU: ShadowU;
+@group(3) @binding(1) var shadow_tex0: texture_depth_2d;
+@group(3) @binding(2) var shadow_tex1: texture_depth_2d;
+@group(3) @binding(3) var shadow_tex2: texture_depth_2d;
+@group(3) @binding(4) var shadow_samp: sampler_comparison;
+
+fn sample_cascade(tex: texture_depth_2d, uv: vec2<f32>, depth_ref: f32) -> f32 {
+  let texel = 1.0 / shadowU.params.z;
+  var sum = 0.0;
+  for (var dy = -1; dy <= 1; dy++) {
+    for (var dx = -1; dx <= 1; dx++) {
+      sum += textureSampleCompareLevel(tex, shadow_samp, uv + vec2<f32>(f32(dx), f32(dy)) * texel, depth_ref);
+    }
+  }
+  return sum / 9.0;
+}
+
+// 1.0 = fully lit, 0.0 = fully in the sun's own shadow; `n`/`l` the surface normal and the direction TO the
+// sun (realistic_surface's own convention). Picks the nearest cascade that reaches this fragment's own
+// camera distance; a fragment past every cascade's reach (the far field, beyond the CSM's own range) reads
+// as lit rather than guessing.
+fn shadow_factor(world: vec3<f32>, n: vec3<f32>, l: vec3<f32>) -> f32 {
+    if (shadowU.params.y < 0.5) {
+        return 1.0;
+    }
+    let dist = length(frame.cam_pos.xyz - world);
+    var cascade = -1;
+    if (dist < shadowU.splits.x) {
+        cascade = 0;
+    } else if (dist < shadowU.splits.y) {
+        cascade = 1;
+    } else if (dist < shadowU.splits.z) {
+        cascade = 2;
+    }
+    if (cascade < 0) {
+        return 1.0; // past the CSM's own far reach: no data, assume lit rather than wrong
+    }
+    // Normal-offset bias (not a plain depth bias): the sample point itself moves along the surface normal
+    // before it is projected into light space, scaled by the cascade's own world-space texel size (wider
+    // cascades need a wider offset to clear the same shadow-map texel) and by the light's grazing angle (a
+    // texel at a steep angle covers more world distance, so needs more offset) -- tuned for thin tubular
+    // members, where a plain depth bias wide enough for a flat plate punches straight through a thin wall.
+    let ndotl = clamp(dot(n, l), 0.0, 1.0);
+    let texel_world = shadowU.params.x * pow(2.0, f32(cascade));
+    let offset = n * texel_world * mix(3.0, 0.75, ndotl);
+    let clip = shadowU.cascade_vp[cascade] * vec4<f32>(world + offset, 1.0);
+    if (clip.w <= 0.0) {
+        return 1.0;
+    }
+    let ndc = clip.xy / clip.w;
+    if (abs(ndc.x) > 1.0 || abs(ndc.y) > 1.0) {
+        return 1.0; // outside this cascade's own coverage
+    }
+    let uv = ndc * vec2<f32>(0.5, -0.5) + vec2<f32>(0.5, 0.5);
+    let depth_ref = clamp(clip.z / clip.w, 0.0, 1.0);
+    if (cascade == 0) {
+        return sample_cascade(shadow_tex0, uv, depth_ref);
+    } else if (cascade == 1) {
+        return sample_cascade(shadow_tex1, uv, depth_ref);
+    }
+    return sample_cascade(shadow_tex2, uv, depth_ref);
+}
+
 fn ibl(n: vec3<f32>, v: vec3<f32>, diffuse: vec3<f32>, f0: vec3<f32>, rough: f32, specular: bool) -> vec3<f32> {
     let irr = textureSampleLevel(env_irr, env_samp, env_uv(n), 0.0).rgb;
     var c = diffuse * irr / PI;
@@ -947,7 +1042,10 @@ fn fs_main(in: VOut) -> @location(0) vec4<f32> {
         let diffuse = rgb * (1.0 - metal);
         let specular = in.material.z > 0.5;
         let f0 = mix(vec3<f32>(0.04), rgb, metal);
-        let irradiance = frame.params.y * clamp(dot(n, l), 0.0, 1.0);
+        // The sun shadow only ever attenuates the direct term (irradiance): ambient (params.x) and IBL stay
+        // lit, the same way a real shadow still leaves a surface lit by the open sky.
+        let shadow = shadow_factor(in.world, n, l);
+        let irradiance = frame.params.y * clamp(dot(n, l), 0.0, 1.0) * shadow;
         var out_rgb = diffuse * (frame.params.x + irradiance) / PI;
         if (specular) {
             out_rgb = out_rgb + irradiance * brdf_ggx(l, v, n, f0, rough);
