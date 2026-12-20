@@ -980,13 +980,44 @@ fn hash3(p: vec3<f32>) -> f32 {
     return fract(sin(dot(p, vec3<f32>(12.9898, 78.233, 37.719))) * 43758.5453123);
 }
 
+// A thin, dark line wherever a world-space axis-aligned grid of period `spacing` is crossed, in whichever
+// 2D plane best fits this surface (the two world axes `n` leans away from least): plate panel seams and
+// their weld beads both read as this one line (a real seam IS usually welded) -- `width` the line's own
+// world-space half-width. Also returns, in .y, this cluster's own distance to the NEAREST seam (world
+// units), for chips() below to cluster near them.
+fn panel_seam(world: vec3<f32>, n: vec3<f32>, spacing: f32, width: f32) -> vec2<f32> {
+    let an = abs(n);
+    var uv: vec2<f32>;
+    if (an.z >= an.x && an.z >= an.y) {
+        uv = world.xy;
+    } else if (an.x >= an.y) {
+        uv = world.yz;
+    } else {
+        uv = world.xz;
+    }
+    let f = fract(uv / spacing);
+    let cell = min(f, vec2<f32>(1.0) - f) * spacing; // distance to the nearest seam (fract = 0 or 1), each axis
+    let dist = min(cell.x, cell.y);
+    return vec2<f32>(1.0 - smoothstep(0.0, width, dist), dist);
+}
+
 // Realistic mode's "not perfect" terms (effects.h AppearanceDesc), applied to a surface's base colour and
 // roughness before lighting: `seed` (the instance's own stable bounding-sphere centre) gives every
 // instance its own small, fixed colour-value/roughness jitter, so a run of identical parts does not read
-// as flat CAD plastic; `world`/`n` give a waterline/underside weathering term (darker and rougher toward
-// `frame.appearance.z`, on downward-facing undersides, and in faint vertical streaks) -- as paint actually
-// weathers at a waterline. Returns (weathered rgb, weathered roughness). A no-op (returns the inputs
-// unchanged) with `frame.appearance.w` (the realistic-mode flag) off.
+// as flat CAD plastic; `world`/`n` give a procedural weathering term, scaled by `frame.appearance.x`
+// (0 = none, a freshly-painted look; Clean/Normal/Weathered presets are the host's own, see oceanTypes.ts)
+// -- as paint actually weathers:
+//   - darker and rougher toward `frame.appearance.z` (the waterline) and on downward-facing undersides,
+//     tinted toward rust rather than just darkened (a real stain is coloured, not merely dimmer), in faint
+//     vertical streaks so it does not read as a flat band;
+//   - plate panel seams/weld lines (~2.6 m world-space grid) and a sparse paint chip at some of them
+//     (bare steel showing through);
+//   - paint unevenness: blotchy brightness noise at two scales (broad touch-up patches, fine grain).
+// The last two (seams/chips/unevenness -- not the waterline/underside term, which a real photo still shows
+// from a distance) fade out with distance from the camera, so a far view stays as clean as the brief's own
+// distance reference photos and only a close-up reads as weathered.
+// Returns (weathered rgb, weathered roughness). A no-op (returns the inputs unchanged) with
+// `frame.appearance.w` (the realistic-mode flag) off.
 fn realistic_surface(seed: vec3<f32>, world: vec3<f32>, n: vec3<f32>, rgb_in: vec3<f32>, rough_in: f32) -> vec4<f32> {
     if (frame.appearance.w < 0.5) {
         return vec4<f32>(rgb_in, rough_in);
@@ -1010,8 +1041,43 @@ fn realistic_surface(seed: vec3<f32>, world: vec3<f32>, n: vec3<f32>, rgb_in: ve
         let streak = 0.5 + 0.5 * sin(world.x * 0.7 + world.y * 1.3 + h1 * 6.2831853);
         let weather =
             clamp(below_water * 0.6 + near_water * 0.4 + underside * 0.5 + streak * 0.15, 0.0, 1.0) * weathering_strength;
-        rgb = rgb * (1.0 - weather * 0.5);
+        // A rust-coloured stain, not just a darkening: real run-off below a fixture or at the waterline
+        // picks up an orange-brown tint, strongest exactly where it would actually collect (underside/near-
+        // water), not evenly over the whole darkened area.
+        let rust_color = vec3<f32>(0.35, 0.19, 0.09);
+        let rust_amount = clamp(near_water * 0.7 + underside * 0.5, 0.0, 1.0) * weathering_strength;
+        rgb = mix(rgb * (1.0 - weather * 0.5), rust_color, rust_amount * 0.35);
         rough = clamp(rough + weather * 0.3, 0.0, 1.0);
+
+        // Fine surface detail: present at any distance in principle, but only worth its own cost (and only
+        // reads as anything but noise) close up -- a far view fading it to 0 keeps the distance photos'
+        // own clean look. 1 under ~40 m, 0 past 200 m.
+        let cam_dist = length(frame.cam_pos.xyz - world);
+        let detail_fade = 1.0 - smoothstep(40.0, 200.0, cam_dist);
+        if (detail_fade > 0.0) {
+            let seam = panel_seam(world, n, 2.6, 0.045);
+            let seam_mask = seam.x * weathering_strength * detail_fade;
+            rgb = rgb * (1.0 - seam_mask * 0.35);
+            rough = clamp(rough + seam_mask * 0.2, 0.0, 1.0);
+
+            // Touch-up patches: coarse (~7 m) blocky brightness variation -- a patch is a discrete
+            // repainted rectangle, not a smooth gradient, so a quantized cell (not interpolated noise) is
+            // the more faithful shape here. Grain: a finer, per-fragment version of the same idea.
+            let patch_noise = hash3(floor(world * 0.14) + seed + vec3<f32>(50.0, 0.0, 0.0));
+            let grain = hash3(world * 2.0 + seed);
+            let uneven = ((patch_noise - 0.5) * 0.18 + (grain - 0.5) * 0.06) * weathering_strength * detail_fade;
+            rgb = rgb * (1.0 + uneven);
+
+            // A sparse paint chip at a seam/corner (bare steel showing through): rare (the top ~1.2% of a
+            // per-cluster hash), and only within a couple of centimetres of a seam line (edges/corners wear
+            // first), scaled by weathering_strength like every other detail term here.
+            let chip_noise = hash3(floor(world * 3.0) + seed + vec3<f32>(99.0, 0.0, 0.0));
+            let chip = step(0.988, chip_noise) * (1.0 - smoothstep(0.0, 0.2, seam.y));
+            let bare_steel = vec3<f32>(0.5, 0.5, 0.47);
+            let chip_mix = chip * weathering_strength * detail_fade;
+            rgb = mix(rgb, bare_steel, chip_mix);
+            rough = clamp(rough + chip_mix * 0.4, 0.0, 1.0);
+        }
     }
     return vec4<f32>(rgb, rough);
 }

@@ -2028,6 +2028,55 @@ void test_appearance(NativeDevice &dev) {
     CHECK(ja != jb); // different instances, different jitter
 }
 
+// Procedural weathering detail (effects.h AppearanceDesc::weathering_strength, shaders.h's panel_seam +
+// realistic_surface): a plate panel seam darkens a surface right at a 2.6 m world-space gridline and does
+// not at its own cell midpoint, close to the camera -- and that difference fades away at ~200 m, so a
+// distant view stays as clean as the brief's own distance reference photos.
+void test_weathering_detail(NativeDevice &dev) {
+    Stage s(dev, -4, 4, -4, 4);
+    // Two identical flat plates at the SAME world x/y range (so the position-only streak term matches
+    // between them) but very different distances from the camera (Stage's own fixed eye, effectively at
+    // world z = 10): one close (z = 9, ~1 m away: full detail), one far (z = -190, ~200 m away: the
+    // seam/chip/unevenness terms fully faded). Both drawn in the SAME frame at the SAME screen position is
+    // fine here -- only one is ever sampled per CHECK below, and occlusion does not matter since both are
+    // opaque, z-tested, and never overlapping in world Z by anywhere near each other's extent.
+    const uint32_t near_plate = add_rect(s.r, -3.9f, -3.9f, 3.9f, 3.9f, 9.0f, {0.6f, 0.6f, 0.6f, 1}, 0);
+    for (uint32_t id : {near_plate}) {
+        InstanceDesc d = s.r.instance_desc(id);
+        d.metalness = 0.0f;
+        d.roughness = 0.5f;
+        s.r.set_instance(id, d);
+    }
+    s.r.set_lighting(0.6f, 1.0f);
+    AppearanceDesc ap;
+    ap.realistic = true;
+    ap.jitter_strength = 0.0f;
+    ap.weathering_strength = 1.0f;  // Weathered
+    ap.waterline_z = -1000.0f;      // far from the plate: isolate the seam/chip/unevenness terms alone
+    s.r.set_appearance(ap);
+    s.draw();
+    // x = 2.6*1 = 2.6 (exactly on a seam gridline), y = 1.3 (a cell's own midpoint, farthest from any
+    // seam): the gridline point must read darker than the midpoint one, close up.
+    const auto near_on_seam = s.at(2.6f, 0.0f);
+    const auto near_midpoint = s.at(1.3f, 0.0f);
+    CHECK(near_on_seam[1] < near_midpoint[1] - 3);
+
+    // The SAME world x/y pattern, now ~200 m from the camera: the seam/gridline difference must have
+    // faded away (detail_fade -> 0), leaving the two points reading the same, not just "less different".
+    // The near plate is removed first -- otherwise, being so much closer to the camera, it alone would be
+    // what every pixel shows.
+    s.r.remove_instance(near_plate);
+    const uint32_t far_plate = add_rect(s.r, -3.9f, -3.9f, 3.9f, 3.9f, -190.0f, {0.6f, 0.6f, 0.6f, 1}, 0);
+    InstanceDesc fd = s.r.instance_desc(far_plate);
+    fd.metalness = 0.0f;
+    fd.roughness = 0.5f;
+    s.r.set_instance(far_plate, fd);
+    s.draw();
+    const auto far_on_seam = s.at(2.6f, 0.0f);
+    const auto far_midpoint = s.at(1.3f, 0.0f);
+    CHECK(std::abs(far_on_seam[1] - far_midpoint[1]) <= 2);
+}
+
 // Sun shadows (effects.h AppearanceDesc::shadows / renderer.cpp's cascaded shadow maps): a raised plate
 // casts a visible shadow onto a lower one, lands exactly where the renderer's own sun direction
 // (fx::ocean_sun_direction, the same one shadow_factor() lights from) says it must; off in engineering
@@ -2433,6 +2482,7 @@ int main() {
     test_point_lights(*dev);
     test_environment(*dev);
     test_appearance(*dev);
+    test_weathering_detail(*dev);
     test_shadows(*dev);
     test_shadows_empty_scene(*dev);
     test_lighting_presets(*dev);
