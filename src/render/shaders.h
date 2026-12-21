@@ -1079,9 +1079,12 @@ fn realistic_surface(seed: vec3<f32>, world: vec3<f32>, n: vec3<f32>, rgb_in: ve
         let darkish = 1.0 - smoothstep(0.5, 0.58, value);
         let bare_steel_like = greyish * darkish;
         let rust_patch = hash3(floor(world * 1.0) + seed + vec3<f32>(77.0, 0.0, 0.0));
-        let mottle = 0.6 + 0.4 * rust_patch;
-        let bare_rust_amount = bare_steel_like * weathering_strength;
-        rgb = mix(rgb, rust_color, clamp(bare_rust_amount, 0.0, 1.0) * 0.8 * mottle);
+        let mottle = 0.75 + 0.25 * rust_patch;
+        // weathering_strength itself is boosted here (never past 1): bare steel has no coating holding it
+        // back, so even "Normal" reads substantially rusted, not just a shade warmer than its mill-scale
+        // base -- the brief's own hull-interior photo is not a SUBTLE look.
+        let bare_rust_amount = bare_steel_like * clamp(weathering_strength * 1.4, 0.0, 1.0);
+        rgb = mix(rgb, rust_color, clamp(bare_rust_amount, 0.0, 1.0) * 0.95 * mottle);
         rough = clamp(rough + bare_rust_amount * 0.3, 0.0, 1.0);
 
         // Fine surface detail: present at any distance in principle, but only worth its own cost (and only
