@@ -1078,10 +1078,10 @@ fn realistic_surface(seed: vec3<f32>, world: vec3<f32>, n: vec3<f32>, rgb_in: ve
         let value = (rgb_in.r + rgb_in.g + rgb_in.b) / 3.0;
         let darkish = 1.0 - smoothstep(0.5, 0.58, value);
         let bare_steel_like = greyish * darkish;
-        let rust_patch = hash3(floor(world * 0.5) + seed + vec3<f32>(77.0, 0.0, 0.0));
-        let mottle = 0.7 + 0.3 * rust_patch;
+        let rust_patch = hash3(floor(world * 1.0) + seed + vec3<f32>(77.0, 0.0, 0.0));
+        let mottle = 0.6 + 0.4 * rust_patch;
         let bare_rust_amount = bare_steel_like * weathering_strength;
-        rgb = mix(rgb, rust_color, clamp(bare_rust_amount, 0.0, 1.0) * 0.6 * mottle);
+        rgb = mix(rgb, rust_color, clamp(bare_rust_amount, 0.0, 1.0) * 0.8 * mottle);
         rough = clamp(rough + bare_rust_amount * 0.3, 0.0, 1.0);
 
         // Fine surface detail: present at any distance in principle, but only worth its own cost (and only
