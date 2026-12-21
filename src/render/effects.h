@@ -192,8 +192,9 @@ enum class OceanQuality : uint32_t {
 // licensed web-ocean project; see ocean_shaders.h and NOTICE) and drawn as a surface after the opaque model
 // and before the transparent one, against the renderer's own depth buffer: a structure above `level_z` is
 // never touched (it was already drawn, and the ocean fails the depth test there); a structure below it is
-// seen through the water, tinted and faded with distance travelled underwater (Beer-Lambert in `water_color`
-// / `absorption`), or hidden entirely in deep water. The world is z-up: `level_z` is the still water level
+// seen through the water (`transparent`), refracted by the waves and faded with the distance travelled
+// underwater (Beer-Lambert, `clarity`; red goes first) into the water's own colour, and so hidden entirely in
+// deep water. The world is z-up: `level_z` is the still water level
 // along world z, and wind/swell directions are radians measured in the world's xy (horizontal) plane.
 //
 // Driven by the same wind/swell/fetch parameters web-ocean exposes (not significant height / peak period
@@ -207,10 +208,18 @@ struct OceanDesc {
     float swell_hs = 0.0f;        // metres, 0 = no swell
     float swell_direction = 0.0f; // radians, world xy
     float swell_period = 10.0f;   // seconds, the swell's peak period
-    // Absorption (Beer-Lambert, per metre, linear RGB) of a submerged structure's colour into `water_color`
-    // with depth travelled underwater along the view ray; higher = murkier, shorter visible depth.
-    std::array<float, 3> water_color{0.02f, 0.08f, 0.11f}; // linear RGB, the colour deep water fades to
-    float absorption = 0.12f;                              // 1/m
+    // Linear RGB, the colour deep water fades to. Its hue also sets which light the water takes first
+    // (fx::ocean_extinction): the channel it holds least of.
+    std::array<float, 3> water_color{0.02f, 0.08f, 0.11f};
+    // 1/m, the extinction `clarity` stands for (3 / clarity). Only read when `clarity` is 0.
+    float absorption = 0.12f;
+    // See-through water: what lies below the surface shows, refracted by the waves and faded with the distance
+    // the view ray travels in the water. Off = the opaque surface, its body colour alone.
+    bool transparent = true;
+    // Metres of visibility: the distance in the water after which about 5% of a thing's contrast is left (in
+    // the clearest channel). Around 50 is clear ocean water, 25 a clear day in the North Sea, 8 murky coastal
+    // water. 0 = use `absorption` instead.
+    float clarity = 25.0f;
     // The surface's own alpha where there is nothing beneath it to tint (open sea, or the far background):
     // 1 = opaque deep-water look: < 1 lets a little of the background show at the horizon.
     float opacity = 1.0f;
@@ -229,6 +238,13 @@ struct OceanDesc {
 // (never NaN/negative where that would divide by zero or break the FFT), and defaults a non-positive
 // `patch_size` / `swell_period` / `fetch`. Pure data validation, no GPU: Renderer::set_ocean applies it.
 OceanDesc sanitize_ocean(const OceanDesc &desc);
+
+namespace fx {
+// Beer-Lambert extinction (1/m, linear RGB) of the water: 3 / clarity in the channel `water_color` is
+// brightest in (so exp(-3), about 5%, is left at `clarity` metres), more in the others -- red goes first in
+// blue or green water, which is why yellow steel turns green on its way down. ocean_shaders.h applies it.
+std::array<float, 3> ocean_extinction(const OceanDesc &desc);
+} // namespace fx
 
 // A point light, three.js' PointLight: `intensity` in candela, falling off as 1 / distance^decay and to
 // zero at `range` (0 = no cutoff). `flicker` 0..1 modulates the intensity with seeded noise in time

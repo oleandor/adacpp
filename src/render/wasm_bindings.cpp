@@ -323,8 +323,9 @@ public:
         renderer_->reset_environment_map();
     }
     // {enabled, levelZ, windSpeed (m/s), windDirection (radians), fetch (m), swellHs (m), swellDirection
-    // (radians), swellPeriod (s), waterColor: [r, g, b], absorption, opacity, patchSize (m),
-    // quality: "low" | "high"}; sanitized (fx::sanitize_ocean), so bad values fall back rather than throw.
+    // (radians), swellPeriod (s), waterColor: [r, g, b], transparent, clarity (m of visibility), absorption
+    // (1/m, instead of clarity), opacity, patchSize (m), quality: "low" | "high", reflections}; sanitized
+    // (fx::sanitize_ocean), so bad values fall back rather than throw.
     void set_ocean(emscripten::val settings) {
         renderer_->set_ocean(ocean_from_json(to_json(settings)));
     }

@@ -67,6 +67,7 @@ OceanDesc sanitize_ocean(const OceanDesc &desc) {
         c = fix(c, 0.0f, 1.0f, 0.0f);
     d.absorption = fix(d.absorption, 0.0f, 10.0f, 0.12f);
     d.opacity = fix(d.opacity, 0.0f, 1.0f, 1.0f);
+    d.clarity = fix(d.clarity, 0.0f, 1000.0f, 25.0f);
     if (d.quality != OceanQuality::Low && d.quality != OceanQuality::High)
         d.quality = OceanQuality::Low;
     d.patch_size = d.patch_size > 1.0f && std::isfinite(d.patch_size) ? d.patch_size : 400.0f;
@@ -74,6 +75,15 @@ OceanDesc sanitize_ocean(const OceanDesc &desc) {
 }
 
 namespace fx {
+
+std::array<float, 3> ocean_extinction(const OceanDesc &desc) {
+    const float clearest = desc.clarity > 0.0f ? 3.0f / desc.clarity : desc.absorption;
+    const float top = std::max({desc.water_color[0], desc.water_color[1], desc.water_color[2], 1e-4f});
+    std::array<float, 3> c{};
+    for (int k = 0; k < 3; ++k)
+        c[k] = clearest * std::min(0.45f + 0.55f * top / std::max(desc.water_color[k], 1e-4f), 2.6f);
+    return c;
+}
 
 float jonswap_spectrum(float omega, float omega_peak, float alpha, float gamma) {
     if (omega <= 0.0f || omega_peak <= 0.0f)
@@ -146,14 +156,13 @@ float ocean_spectrum(const std::array<float, 2> &k, const OceanDesc &desc) {
     return sw;
 }
 
-
 std::array<float, 3> ocean_sun_direction(float sun_elevation, float sun_azimuth) {
     return {std::cos(sun_elevation) * std::cos(sun_azimuth), std::cos(sun_elevation) * std::sin(sun_azimuth),
             std::sin(sun_elevation)};
 }
 
 EnvImage ocean_sky_environment(float sun_elevation, float sun_azimuth, bool overcast, float haze, uint32_t width,
-                                uint32_t height) {
+                               uint32_t height) {
     // The renderer's default environment frame (EnvironmentDesc::up = {0, 0, 1}, rotation = 0) maps a
     // world direction (x, y, z) to the environment's own +y-up frame as (ex, ey, ez) = (x, z, -y) (derived
     // from Renderer::Impl::write_effects' basis for that up/rotation); sky_environment's own sun_dir is
@@ -170,7 +179,7 @@ std::array<float, 3> ocean_horizon_color(bool overcast, float haze) {
 }
 
 EnvImage sky_environment(float sun_elevation, float sun_azimuth, bool overcast, float haze, uint32_t width,
-                          uint32_t height) {
+                         uint32_t height) {
     haze = std::clamp(haze, 0.0f, 1.0f);
     EnvImage img;
     img.width = width;

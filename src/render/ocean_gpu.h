@@ -28,6 +28,19 @@ struct OceanReflection {
     std::array<float, 16> view_proj{};
 };
 
+// The opaque scene already drawn this frame, for the water to look through: `color` resolved to one sample,
+// `depth` the main target's own multisampled depth (its depth aspect), which the pass Ocean::draw runs in has
+// attached read-only. `generation` changes whenever any view handed to draw() (the reflection's too) is a new
+// one: a view's address alone may be reused.
+struct OceanScene {
+    WGPUTextureView color = nullptr;
+    WGPUTextureView depth = nullptr;
+    uint64_t generation = 0;
+    std::array<float, 16> clip_to_rel{}; // NDC -> world position relative to the camera's
+    std::array<float, 3> forward{};      // the view direction (unit), world
+    bool ortho = false;
+};
+
 class Ocean {
 public:
     // `frame_layout` (group 0, the Frame uniform) and `env_layout` (the renderer's group 2, Environment::
@@ -60,11 +73,12 @@ public:
     // Draws the surface into the pass already open: sets bind groups 0 (frame, `frame_bind`), 1 (the
     // ocean's own data), 2 (environment, `env_bind` -- the SAME slot and bind group object the main
     // pipeline uses at group 2, set once for the whole frame and never re-set per draw, so this leaves it
-    // exactly as it found it) and 3 (`reflection`, exclusively the ocean's own: no other pipeline declares
-    // group 3, so nothing else needs it left any particular way).
+    // exactly as it found it) and 3 (`scene` and `reflection`, the ocean's own). The pass is one of its own,
+    // between the opaque model and everything drawn after the water: it samples what that model left in
+    // `scene`, so neither texture may be written in it (the depth attachment is read-only).
     void draw(WGPURenderPassEncoder pass, WGPUBindGroup frame_bind, WGPUBindGroup env_bind,
               WGPUTextureFormat color_format, WGPUTextureFormat depth_format, uint32_t sample_count,
-              const OceanReflection &reflection = {});
+              const OceanScene &scene, const OceanReflection &reflection = {});
 
     // The sky as the background, for a perspective camera: a fullscreen pass drawn first in the pass
     // (before the opaque model), replacing the flat background colour with a per-pixel view-ray sample of

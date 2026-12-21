@@ -384,13 +384,11 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
 }
 )WGSL";
 
-// The drawn surface: a single camera-centred grid (ocean_gpu.cpp's grid()), warped so vertex density falls
-// off with distance from the camera (a continuous, seamless stand-in for web-ocean's CDLOD quadtree -- see
-// the Phase 1 notes for why), displaced by summing every cascade's FFT output. Frame/env_uv/env_spec/
-// env_irr mirror shaders.h exactly (same buffer, same group 2 -- see the comment above OceanUniform in
-// ocean_gpu.h for why this must stay in step with it), so the ocean reads this renderer's own image-based
-// lighting instead of web-ocean's Hillaire sky cubemap.
-inline constexpr const char *kOceanSurfaceWGSL = R"WGSL(
+// What every ocean draw shares: the bindings, and the optics of the water. Frame/env_uv/env_spec/env_irr
+// mirror shaders.h exactly (same buffer, same group 2 -- see the comment above OceanUniform in ocean_gpu.h
+// for why this must stay in step with it), so the ocean reads this renderer's own image-based lighting
+// instead of web-ocean's Hillaire sky cubemap.
+inline constexpr const char *kOceanCommonWGSL = R"WGSL(
 struct Frame {
     view_proj: mat4x4<f32>,
     cam_pos: vec4<f32>,
@@ -414,6 +412,7 @@ struct OceanU {
   cascInvL:  array<vec4<f32>, 2>,
   misc:      vec4<f32>,  // cascades, radius, unresolved roughness, foam_gain
   sun:       vec4<f32>,  // fx::ocean_sun_direction(), world xyz (unit), w unused
+  ext:       vec4<f32>,  // fx::ocean_extinction() (1/m, linear RGB), w: 1 = see-through water
 };
 @group(1) @binding(0) var<uniform> U: OceanU;
 @group(1) @binding(1) var dispTex: texture_2d_array<f32>;
@@ -431,15 +430,56 @@ struct OceanU {
 @group(2) @binding(1) var env_spec: texture_2d<f32>;
 @group(2) @binding(2) var env_irr: texture_2d<f32>;
 
-// A planar reflection of the opaque scene (ocean_gpu.h's OceanReflection; group 3, exclusively the
-// ocean's own -- no other pipeline declares it, see Ocean::draw's doc comment). `reflVP` is the mirrored
-// camera's view_proj, the SAME convention as Frame.view_proj; `reflect_tex` is always bound to something
-// valid (the real reflection, or a 1x1 alpha-0 dummy while it is off) so reflect_uv's own alpha IS the
-// reflection's silhouette: 0 outside it falls back to the sky/IBL term below with no separate flag.
-struct ReflectU { view_proj: mat4x4<f32> };
-@group(3) @binding(0) var<uniform> RF: ReflectU;
+// The drawn scene as the water sees it (group 3, the ocean's own; ocean_gpu.h's OceanReflection and
+// OceanScene). `reflect_vp` is the mirrored camera's view_proj, the SAME convention as Frame.view_proj;
+// `reflect_tex` is always bound to something valid (the real reflection, or a 1x1 alpha-0 dummy while it is
+// off) so its own alpha IS the reflection's silhouette: 0 outside it falls back to the sky/IBL term with no
+// separate flag. `scene_tex` is the opaque model resolved, `scene_depth` its depth, still multisampled (the
+// ocean pass has that same depth attached read-only).
+struct SceneU {
+  reflect_vp:  mat4x4<f32>,
+  clip_to_rel: mat4x4<f32>,  // NDC -> world, relative to the camera position (so no precision is lost)
+  fwd:         vec4<f32>,    // the view direction (unit), w: 1 = orthographic
+};
+@group(3) @binding(0) var<uniform> SC: SceneU;
 @group(3) @binding(1) var reflect_tex: texture_2d<f32>;
-@group(3) @binding(2) var reflect_samp: sampler;
+@group(3) @binding(2) var clamp_samp: sampler;
+@group(3) @binding(3) var scene_tex: texture_2d<f32>;
+@group(3) @binding(4) var scene_depth: texture_depth_multisampled_2d;
+
+const FX_LINEAR: u32 = 1u;
+const FAR: f32 = 1e5;         // metres: the "scene point" where nothing was drawn
+const WATER_ETA: f32 = 0.752; // 1 / 1.33
+
+// The scene copy and the reflection hold what the model's own shader wrote: linear light in the HDR target,
+// sRGB-encoded without it (shaders.h's fs_main). The water works in linear light and writes the same way.
+fn from_target(c: vec3<f32>) -> vec3<f32> {
+  if ((F.fx_info.y & FX_LINEAR) != 0u) { return c; }
+  let v = clamp(c, vec3<f32>(0.0), vec3<f32>(1.0));
+  return select(pow((v + 0.055) / 1.055, vec3<f32>(2.4)), v / 12.92, v <= vec3<f32>(0.04045));
+}
+fn to_target(c: vec3<f32>) -> vec3<f32> {
+  if ((F.fx_info.y & FX_LINEAR) != 0u) { return c; }
+  let v = clamp(c, vec3<f32>(0.0), vec3<f32>(1.0));
+  return select(1.055 * pow(v, vec3<f32>(1.0 / 2.4)) - 0.055, v * 12.92, v <= vec3<f32>(0.0031308));
+}
+
+// Camera-relative world position <-> the main target's uv.
+fn rel_at(uv: vec2<f32>, depth: f32) -> vec3<f32> {
+  let p = SC.clip_to_rel * vec4<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, depth, 1.0);
+  return p.xyz / p.w;
+}
+fn uv_of(rel: vec3<f32>) -> vec2<f32> {
+  let c = F.view_proj * vec4<f32>(rel + F.cam_pos.xyz, 1.0);
+  return c.xy / max(c.w, 1e-5) * vec2<f32>(0.5, -0.5) + 0.5;
+}
+
+// What is left of a colour after `len` metres of water with the thing `drop` metres under the surface: the
+// light out to the eye, and (less, it comes from the whole sky) the daylight down to it.
+const DOWN: f32 = 0.25;
+fn water_transmission(len: f32, drop: f32) -> vec3<f32> {
+  return exp(-U.ext.rgb * (len + DOWN * max(drop, 0.0)));
+}
 
 fn env_uv(d: vec3<f32>) -> vec2<f32> {
   let e = normalize(vec3<f32>(dot(F.env_rot[0].xyz, d), dot(F.env_rot[1].xyz, d), dot(F.env_rot[2].xyz, d)));
@@ -451,12 +491,18 @@ fn env_uv(d: vec3<f32>) -> vec2<f32> {
 // perturbs it for the wave-rippled look -- the same surface normal the shading below already computed, so
 // this costs one more matrix-vector multiply and a couple of lines, not a second pass of its own.
 fn reflect_uv(world: vec3<f32>, nrm: vec3<f32>) -> vec2<f32> {
-  let clip = RF.view_proj * vec4<f32>(world, 1.0);
+  let clip = SC.reflect_vp * vec4<f32>(world, 1.0);
   let ndc = clip.xy / max(clip.w, 1e-5);
   let uv = ndc * vec2<f32>(0.5, -0.5) + vec2<f32>(0.5, 0.5);
   return clamp(uv + nrm.xy * 0.03, vec2<f32>(0.0015), vec2<f32>(0.9985));
 }
 
+)WGSL";
+
+// The drawn surface: a single camera-centred grid (ocean_gpu.cpp's grid()), warped so vertex density falls
+// off with distance from the camera (a continuous, seamless stand-in for web-ocean's CDLOD quadtree -- see
+// the Phase 1 notes for why), displaced by summing every cascade's FFT output. Follows kOceanCommonWGSL.
+inline constexpr const char *kOceanSurfaceWGSL = R"WGSL(
 struct VSOut {
   @builtin(position) pos: vec4<f32>,
   @location(0) rel: vec3<f32>,
@@ -501,6 +547,61 @@ fn foamPattern(xy: vec2<f32>, t: f32) -> f32 {
   return a * 0.78 + b * 0.22;
 }
 
+// The light that comes up through the surface at `s` (camera-relative) along the view direction `dir`: the
+// scene behind it, refracted by the wave slope `sl`, faded over the way through the water into the water's
+// own colour `body`. `frag` is the fragment's position; the scene's depth samples in front of it are not
+// under water, so a refracted lookup that lands on one is dropped for the straight one -- else a leg above
+// the surface smears into the water behind it.
+fn see_through(frag: vec4<f32>, s: vec3<f32>, dir: vec3<f32>, sl: vec2<f32>, body: vec3<f32>) -> vec3<f32> {
+  let size = vec2<f32>(textureDimensions(scene_depth));
+  let uv0 = frag.xy / size;
+  // Straight on, to know how much water there is to bend the ray in.
+  var far0 = FAR;
+  for (var k = 0; k < 4; k++) {
+    let d = textureLoad(scene_depth, vec2<i32>(frag.xy), k);
+    if (d > 0.0 && d <= frag.z) { far0 = min(far0, dot(rel_at(uv0, d) - s, dir)); }
+  }
+  // Twice: what the bent ray finds may be nearer than what is straight behind, and then bends it less (or a
+  // leg spreads sideways into the water next to it where it goes through the surface).
+  var uv = uv0;
+  var at = far0;
+  for (var i = 0; i < 2; i++) {
+    let bent = uv_of(s + dir * min(at, 12.0) + vec3<f32>(sl * 0.3 * clamp(at, 0.0, 8.0), 0.0));
+    if (any(bent <= vec2<f32>(0.0)) || any(bent >= vec2<f32>(1.0))) { uv = uv0; break; }
+    uv = bent;
+    for (var k = 0; k < 4; k++) {
+      let d = textureLoad(scene_depth, vec2<i32>(uv * size), k);
+      if (d <= 0.0) { continue; }
+      let p = rel_at(uv, d) - s;
+      if (d > frag.z || p.z > 0.0) { uv = uv0; at = 0.0; break; }
+      at = min(at, length(p));
+    }
+  }
+  // The refracted ray goes down more steeply than the straight one the scene was drawn along: the water in
+  // front of a point `drop` below the surface is shorter than the straight distance to it.
+  let cosr = sqrt(1.0 - (1.0 - dir.z * dir.z) * WATER_ETA * WATER_ETA);
+  let xyi = vec2<i32>(uv * size);
+  var trans = vec3<f32>(0.0);
+  var veil = vec3<f32>(0.0);
+  var n = 0.0;
+  for (var k = 0; k < 4; k++) {
+    let d = textureLoad(scene_depth, xyi, k);
+    if (d > frag.z) { continue; }
+    n += 1.0;
+    if (d <= 0.0) { veil += vec3<f32>(1.0); continue; } // open water: the body colour alone
+    let p = rel_at(uv, d) - s;
+    let geo = length(p);
+    let drop = max(-p.z, 0.0);
+    let len = mix(geo, min(drop / cosr, geo), smoothstep(0.0, 0.5, drop));
+    let t = water_transmission(len, drop);
+    trans += t;
+    veil += vec3<f32>(1.0) - t;
+  }
+  if (n == 0.0) { return body; }
+  let scene = from_target(textureSampleLevel(scene_tex, clamp_samp, uv, 0.0).rgb);
+  return (scene * trans + body * veil) / n;
+}
+
 @fragment fn fs(in: VSOut) -> @location(0) vec4<f32> {
   let xy = in.xy;
   var s = vec2<f32>(0.0);
@@ -516,7 +617,7 @@ fn foamPattern(xy: vec2<f32>, t: f32) -> f32 {
     cov += vec3<f32>(max(mv.x - dv.x * dv.x, 0.0), max(mv.y - dv.y * dv.y, 0.0), mv.z - dv.x * dv.y);
   }
   let dist = length(in.rel);
-  let V = -in.rel / max(dist, 1e-6);
+  let V = select(-in.rel / max(dist, 1e-6), -SC.fwd.xyz, SC.fwd.w > 0.5);
   let Ld = U.sun.xyz;
 
   let unres = U.misc.z + 0.0035 * smoothstep(30.0, 500.0, dist);
@@ -553,8 +654,8 @@ fn foamPattern(xy: vec2<f32>, t: f32) -> f32 {
   // and Ocean::draw's), the sky/IBL term everywhere else (open water, or reflections off/not ready, where
   // the bound texture is the 1x1 alpha-0 dummy and this mix is a no-op).
   let world = in.rel + F.cam_pos.xyz;
-  let sceneRefl = textureSampleLevel(reflect_tex, reflect_samp, reflect_uv(world, nrm), 0.0);
-  let refl = mix(skyRefl, sceneRefl.rgb, sceneRefl.a);
+  let sceneRefl = textureSampleLevel(reflect_tex, clamp_samp, reflect_uv(world, nrm), 0.0);
+  let refl = mix(skyRefl, from_target(sceneRefl.rgb), sceneRefl.a);
   let Fr = fresnelWater(max(dot(nrm, V), 0.0));
 
   var body = U.water.rgb * (skyN * 1.6 + sunE * max(Ld.z, 0.0) * 0.8);
@@ -573,6 +674,7 @@ fn foamPattern(xy: vec2<f32>, t: f32) -> f32 {
   let foamAlb = vec3<f32>(0.85, 0.9, 0.93);
   let foamLit = foamAlb * (sunE * max(dot(nrm, Ld), 0.0) * 0.3 + skyN * 1.2);
 
+  if (U.ext.w > 0.5) { body = see_through(in.pos, in.rel, -V, sl, body); }
   var col = body * (1.0 - Fr) + refl * Fr + spec;
   col = mix(col, foamLit, foamMask * 0.95);
 
@@ -580,7 +682,7 @@ fn foamPattern(xy: vec2<f32>, t: f32) -> f32 {
   // distance absorption; see the hand-back notes on the Phase 2 depth-aware version).
   let hz = exp(-dist / 4000.0);
   col = mix(U.water.rgb, col, clamp(hz + 0.4, 0.0, 1.0));
-  return vec4<f32>(col, U.water.a);
+  return vec4<f32>(to_target(col), U.water.a);
 }
 )WGSL";
 
@@ -642,7 +744,9 @@ struct VO { @builtin(position) pos: vec4<f32>, @location(0) dir: vec3<f32> };
 
 @fragment fn fs(in: VO) -> @location(0) vec4<f32> {
   let c = textureSampleLevel(env_spec, env_samp, env_uv(normalize(in.dir)), 0.0).rgb;
-  return vec4<f32>(c, 1.0);
+  if ((F.fx_info.y & 1u) != 0u) { return vec4<f32>(c, 1.0); } // FX_LINEAR, the HDR target
+  let v = clamp(c, vec3<f32>(0.0), vec3<f32>(1.0));
+  return vec4<f32>(select(1.055 * pow(v, vec3<f32>(1.0 / 2.4)) - 0.055, v * 12.92, v <= vec3<f32>(0.0031308)), 1.0);
 }
 )WGSL";
 

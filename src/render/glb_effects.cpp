@@ -380,6 +380,9 @@ OceanDesc ocean_from_json(const std::string &text) {
         d.water_color = vec3(o, "waterColor", d.water_color);
         d.absorption = num(o, "absorption", d.absorption);
         d.opacity = num(o, "opacity", d.opacity);
+        d.transparent = flag(o, "transparent", d.transparent);
+        // An older caller that only knows `absorption` keeps the visibility it asked for.
+        d.clarity = num(o, "clarity", o.contains("absorption") ? 0.0f : d.clarity);
         d.patch_size = num(o, "patchSize", d.patch_size);
         if (o.contains("quality") && o["quality"].is_string())
             d.quality = o["quality"].get<std::string>() == "high" ? OceanQuality::High : OceanQuality::Low;

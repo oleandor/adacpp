@@ -32,6 +32,8 @@ void test_sanitize_defaults() {
     CHECK(s.wind_speed == d.wind_speed);
     CHECK(s.quality == d.quality);
     CHECK(s.patch_size == d.patch_size);
+    CHECK(s.clarity == d.clarity);
+    CHECK(s.transparent);
 }
 
 void test_sanitize_clamps_bad_input() {
@@ -45,6 +47,7 @@ void test_sanitize_clamps_bad_input() {
     d.patch_size = 0.0f;
     d.water_color = {-1.0f, 2.0f, 0.5f};
     d.quality = static_cast<OceanQuality>(99u);
+    d.clarity = -4.0f;
     d.level_z = std::numeric_limits<float>::quiet_NaN();
     d.wind_direction = std::numeric_limits<float>::infinity();
     const OceanDesc s = sanitize_ocean(d);
@@ -58,8 +61,32 @@ void test_sanitize_clamps_bad_input() {
     CHECK(s.water_color[0] >= 0.0f && s.water_color[0] <= 1.0f);
     CHECK(s.water_color[1] >= 0.0f && s.water_color[1] <= 1.0f);
     CHECK(s.quality == OceanQuality::Low);
+    CHECK(s.clarity == 0.0f);
+    d.clarity = std::numeric_limits<float>::quiet_NaN();
+    CHECK(sanitize_ocean(d).clarity == OceanDesc{}.clarity);
     CHECK(std::isfinite(s.level_z));
     CHECK(std::isfinite(s.wind_direction));
+}
+
+void test_extinction_follows_clarity_and_colour() {
+    OceanDesc d;
+    d.clarity = 20.0f;
+    d.water_color = {0.02f, 0.08f, 0.11f};
+    const auto blue = fx::ocean_extinction(d);
+    CHECK(std::fabs(std::exp(-blue[2] * 20.0f) - 0.05f) < 0.002f); // 5% left at the visibility distance
+    CHECK(blue[0] > blue[1] && blue[1] > blue[2]);                 // red goes first
+    d.water_color = {0.045f, 0.085f, 0.07f};
+    const auto green = fx::ocean_extinction(d);
+    CHECK(green[0] > green[1] && green[2] > green[1]); // green water lets green through best
+    d.clarity = 10.0f;
+    CHECK(std::fabs(fx::ocean_extinction(d)[1] - 2 * green[1]) < 1e-5f);
+    // clarity 0: the older `absorption` (1/m) instead; no water colour at all still gives finite numbers.
+    d.clarity = 0.0f;
+    d.absorption = 0.4f;
+    CHECK(std::fabs(fx::ocean_extinction(d)[1] - 0.4f) < 1e-5f);
+    d.water_color = {0, 0, 0};
+    for (float c : fx::ocean_extinction(d))
+        CHECK(std::isfinite(c) && c > 0.0f);
 }
 
 void test_jonswap_peak_scales_with_wind_and_fetch() {
@@ -189,6 +216,7 @@ void test_ocean_sun_direction_follows_elevation_azimuth() {
 int main() {
     test_sanitize_defaults();
     test_sanitize_clamps_bad_input();
+    test_extinction_follows_clarity_and_colour();
     test_jonswap_peak_scales_with_wind_and_fetch();
     test_jonswap_spectrum_peaks_at_omega_peak();
     test_donelan_banner_normalised_and_symmetric();

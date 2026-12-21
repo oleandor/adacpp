@@ -1219,8 +1219,14 @@ struct Renderer::Impl {
 
     TextureRef msaa_tex, depth_tex;
     TextureViewRef msaa_view, depth_view;
-    TextureViewRef depth_only_view; // the depth aspect alone, for the occlusion pyramid
+    TextureViewRef depth_only_view; // the depth aspect alone, for the occlusion pyramid and the ocean
     uint32_t target_w = 0, target_h = 0;
+
+    // The opaque model resolved to one sample, for the ocean to look through (ocean_gpu.h's OceanScene);
+    // built the first time a frame has an ocean. `ocean_views` counts the views the ocean's bind group holds.
+    TextureRef scene_copy_tex;
+    TextureViewRef scene_copy_view;
+    uint64_t ocean_views = 0;
 
     // The ocean's planar reflection pass (encode_reflection_pass): its own MSAA colour+depth, resolved
     // colour (what Ocean::draw samples), Frame uniform/bind group and compacted-visible-cluster buffer --
@@ -1875,6 +1881,8 @@ struct Renderer::Impl {
         WGPUTextureViewDescriptor vd = WGPU_TEXTURE_VIEW_DESCRIPTOR_INIT;
         vd.aspect = WGPUTextureAspect_DepthOnly;
         depth_only_view.reset(wgpuTextureCreateView(depth_tex.get(), &vd));
+        scene_copy_tex.reset();
+        scene_copy_view.reset();
         // HZB is lazily allocated in encode_gpu_culled() only when 2M+ triangles trigger GPU culling.
         hzb_tex.reset();
         hzb_view.reset();
@@ -1883,6 +1891,19 @@ struct Renderer::Impl {
         hzb_reduce_binds.clear();
         hzb_w = hzb_h = hzb_levels = 0;
         cull_binds_dirty = true;
+    }
+
+    void ensure_scene_copy() {
+        if (scene_copy_tex)
+            return;
+        WGPUTextureDescriptor d = WGPU_TEXTURE_DESCRIPTOR_INIT;
+        d.label = sv("adacpp.scene_copy");
+        d.size = {target_w, target_h, 1};
+        d.format = scene_format();
+        d.usage = WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_TextureBinding;
+        scene_copy_tex.reset(wgpuDeviceCreateTexture(device, &d));
+        scene_copy_view.reset(wgpuTextureCreateView(scene_copy_tex.get(), nullptr));
+        ++ocean_views;
     }
 
     // The reflection pass's own targets, sized `w` x `h` (already scaled down from target_w/h by the
@@ -1912,6 +1933,7 @@ struct Renderer::Impl {
         d.format = scene_format();
         reflect_resolve_tex.reset(wgpuDeviceCreateTexture(device, &d));
         reflect_resolve_view.reset(wgpuTextureCreateView(reflect_resolve_tex.get(), nullptr));
+        ++ocean_views;
     }
 
     // kShadowCascades square depth-only textures, `size` texels each (512 at the Low quality tier, 1024 at
@@ -2798,12 +2820,13 @@ struct Renderer::Impl {
     }
 
     // One render pass. `clear` starts from the background (else loads what an earlier pass left), `resolve`
-    // ends the frame into `target`.
+    // ends the frame into `target`. A pass that does not end the frame may still leave a resolved copy of
+    // itself in `copy`.
     WGPURenderPassEncoder begin_pass(WGPUCommandEncoder enc, WGPUTextureView target, bool clear_targets, bool resolve,
-                                     const char *label) {
+                                     const char *label, WGPUTextureView copy = nullptr) {
         WGPURenderPassColorAttachment ca = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
         ca.view = msaa_view.get();
-        ca.resolveTarget = resolve ? target : nullptr;
+        ca.resolveTarget = resolve ? target : copy;
         ca.loadOp = clear_targets ? WGPULoadOp_Clear : WGPULoadOp_Load;
         ca.storeOp = resolve ? WGPUStoreOp_Discard : WGPUStoreOp_Store;
         const auto cv = clear_value();
@@ -2828,6 +2851,44 @@ struct Renderer::Impl {
         wgpuRenderPassEncoderSetBindGroup(pass, 2, environment->bind(), 0, nullptr);
         wgpuRenderPassEncoderSetBindGroup(pass, 3, shadow_bind.get(), 0, nullptr);
         return pass;
+    }
+
+    // The water, in a pass of its own between the opaque model and everything drawn after it: it samples that
+    // model's colour (scene_copy_view) and depth, so the depth is attached read-only. Leaves the frame as a
+    // pass that does not resolve: the caller goes on in a new one.
+    void encode_ocean(WGPUCommandEncoder enc, WGPUBindGroup frame, const detail::OceanReflection &reflection) {
+        WGPURenderPassColorAttachment ca = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
+        ca.view = msaa_view.get();
+        ca.loadOp = WGPULoadOp_Load;
+        ca.storeOp = WGPUStoreOp_Store;
+        WGPURenderPassDepthStencilAttachment da = WGPU_RENDER_PASS_DEPTH_STENCIL_ATTACHMENT_INIT;
+        da.view = depth_view.get();
+        da.depthReadOnly = true;
+        da.depthClearValue = kDepthClear; // not used, but a browser refuses the initialiser's NaN
+        da.stencilReadOnly = has_stencil();
+        WGPURenderPassDescriptor rp = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
+        rp.label = sv("adacpp.ocean");
+        rp.colorAttachmentCount = 1;
+        rp.colorAttachments = &ca;
+        rp.depthStencilAttachment = &da;
+
+        detail::OceanScene scene;
+        scene.color = scene_copy_view.get();
+        scene.depth = depth_only_view.get();
+        scene.generation = ocean_views;
+        // Without the camera's translation: a position relative to the camera keeps its precision however far
+        // from the origin the model stands.
+        Mat4 turn = view, inv{};
+        turn[12] = turn[13] = turn[14] = 0.0f;
+        if (invert(mul(webgpu_proj(), turn), inv))
+            scene.clip_to_rel = inv;
+        scene.forward = {-view[2], -view[6], -view[10]};
+        scene.ortho = ortho;
+
+        WGPURenderPassEncoder pass = wgpuCommandEncoderBeginRenderPass(enc, &rp);
+        ocean_sys->draw(pass, frame, environment->bind(), scene_format(), depth_format, kSampleCount, scene,
+                        reflection);
+        end_pass(pass);
     }
 
     // The ocean's planar reflection pass's own render pass: always clears and resolves (it is drawn once,
@@ -3790,8 +3851,12 @@ struct Renderer::Impl {
         }
         st.cull_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 
-        WGPURenderPassEncoder pass = begin_pass(enc, target, true, true, "adacpp.main");
-        if (ocean_sys->enabled())
+        const bool ocean = ocean_sys->enabled();
+        if (ocean)
+            ensure_scene_copy();
+        WGPURenderPassEncoder pass =
+            begin_pass(enc, target, true, !ocean, "adacpp.main", ocean ? scene_copy_view.get() : nullptr);
+        if (ocean)
             ocean_sys->draw_sky(pass, frame_bind.get(), environment->bind(), scene_format(), depth_format, kSampleCount,
                                 view, proj, ortho);
         wgpuRenderPassEncoderSetBindGroup(pass, 0, frame_bind.get(), 0, nullptr);
@@ -3801,20 +3866,14 @@ struct Renderer::Impl {
         d.lists(false, false, list_in_view);
         draw_caps(d, view_proj);
         wgpuRenderPassEncoderSetBindGroup(pass, 0, frame_bind.get(), 0, nullptr);
-        if (ocean_sys->enabled()) {
-            ocean_sys->draw(pass, frame_bind.get(), environment->bind(), scene_format(), depth_format, kSampleCount,
-                            reflection);
-            // It just changed bind groups 1 / 2 / 3 behind the Drawer's back: make it rebind (as
-            // draw_quads() / draw_particles() already do below) instead of trusting its "nothing changed"
-            // cache. Group 3 now matters to every MainPipe pipeline too (shaders.h's shadow sampling,
-            // Shadows): the ocean's own pipeline layout binds its reflection texture/sampler there
-            // instead, so it must be set back to shadow_bind explicitly, or the next opaque/blended draw
-            // reusing the shared pipeline_layout finds the wrong bind group at that index (a WebGPU
-            // validation error, found live: every draw after the ocean surface failed and the whole frame
-            // came out black whenever the ocean was on).
+        if (ocean) {
+            end_pass(pass);
+            encode_ocean(enc, frame_bind.get(), reflection);
+            pass = begin_pass(enc, target, false, true, "adacpp.after_ocean");
+            wgpuRenderPassEncoderSetBindGroup(pass, 0, frame_bind.get(), 0, nullptr);
+            d.pass = pass; // a new pass has nothing bound yet
             d.bound = nullptr;
             d.bound_geom = nullptr;
-            wgpuRenderPassEncoderSetBindGroup(pass, 3, shadow_bind.get(), 0, nullptr);
         }
         d.blended(nullptr, list_in_view);
         const bool drew_particles = draw_particles(pass, st);
@@ -3901,20 +3960,24 @@ struct Renderer::Impl {
         wgpuComputePassEncoderEnd(cp);
         wgpuComputePassEncoderRelease(cp);
 
-        pass = begin_pass(enc, target, false, true, "adacpp.late");
+        const bool ocean = ocean_sys->enabled();
+        if (ocean)
+            ensure_scene_copy();
+        pass = begin_pass(enc, target, false, !ocean, "adacpp.late", ocean ? scene_copy_view.get() : nullptr);
         wgpuRenderPassEncoderSetBindGroup(pass, 0, frame_bind_late.get(), 0, nullptr);
         Drawer late{*this, pass, st};
         late.tris(false, args_late_buf.get(), &in_view_scratch);
         late.lists(false, false, &in_view_scratch);
         draw_caps(late, view_proj);
         wgpuRenderPassEncoderSetBindGroup(pass, 0, frame_bind_late.get(), 0, nullptr);
-        if (ocean_sys->enabled()) {
-            ocean_sys->draw(pass, frame_bind_late.get(), environment->bind(), scene_format(), depth_format,
-                            kSampleCount, reflection);
-            // Same group-3 rebind as encode_cpu_culled's own "late" draw -- see its comment.
+        if (ocean) {
+            end_pass(pass);
+            encode_ocean(enc, frame_bind_late.get(), reflection);
+            pass = begin_pass(enc, target, false, true, "adacpp.after_ocean");
+            wgpuRenderPassEncoderSetBindGroup(pass, 0, frame_bind_late.get(), 0, nullptr);
+            late.pass = pass; // a new pass has nothing bound yet
             late.bound = nullptr;
             late.bound_geom = nullptr;
-            wgpuRenderPassEncoderSetBindGroup(pass, 3, shadow_bind.get(), 0, nullptr);
         }
         late.blended(args_late_buf.get(), &in_view_scratch);
         if (draw_particles(pass, st)) {

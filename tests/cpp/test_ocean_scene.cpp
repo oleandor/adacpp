@@ -7,7 +7,9 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <memory>
+#include <vector>
 
 #include "native_device.h"
 #include "renderer.h"
@@ -289,7 +291,8 @@ void test_level_update_while_enabled_moves_the_water(NativeDevice &dev) {
 
     OceanDesc ocean;
     ocean.enabled = true;
-    ocean.level_z = 0.0f; // below the plate (z = 5): the plate wins the depth test, drawn opaquely first
+    ocean.transparent = false; // hidden means hidden here: see-through water is tested below
+    ocean.level_z = 0.0f;      // below the plate (z = 5): the plate wins the depth test, drawn opaquely first
     s.r.set_ocean(ocean);
     s.r.set_time(0.0);
     s.draw();
@@ -326,6 +329,206 @@ void test_ocean_enables_environment_after_routine_set_background(NativeDevice &d
     CHECK(!s.r.environment().enabled); // turning it off restores the no-environment default
 }
 
+// An unlit, double-sided quad.
+uint32_t add_quad(Renderer &r, const std::array<float, 12> &corners, const std::array<float, 4> &color,
+                  uint32_t flags = 0) {
+    const uint32_t indices[] = {0, 1, 2, 0, 2, 3};
+    GeometryDesc g;
+    g.positions = corners.data();
+    g.vertex_count = 4;
+    g.indices = indices;
+    g.index_count = 6;
+    const uint32_t instance = r.add_instance(r.add_geometry(g));
+    InstanceDesc d;
+    d.color = color;
+    d.flags = kUnlit | kDoubleSided | flags;
+    r.set_instance(instance, d);
+    return instance;
+}
+
+// The mean colour of the middle of the image.
+std::array<double, 3> mean_center(const std::vector<uint8_t> &image, uint32_t size) {
+    std::array<double, 3> sum{};
+    int n = 0;
+    for (uint32_t y = size / 2 - 8; y < size / 2 + 8; ++y)
+        for (uint32_t x = size / 2 - 8; x < size / 2 + 8; ++x, ++n)
+            for (int k = 0; k < 3; ++k)
+                sum[k] += image[(size_t(y) * size + x) * 4 + k];
+    for (double &c : sum)
+        c /= n;
+    return sum;
+}
+
+// How far a yellow plate `depth` metres under the water moves each channel from the open water's own colour.
+std::array<double, 3> submerged_contrast(NativeDevice &dev, float depth, const OceanDesc &ocean) {
+    std::array<std::array<double, 3>, 2> seen{};
+    for (int with = 0; with < 2; ++with) {
+        Stage s(dev, 20.0f);
+        if (with)
+            add_quad(s.r, {-15, -15, -depth, 15, -15, -depth, 15, 15, -depth, -15, 15, -depth}, {1, 1, 0, 1});
+        s.r.set_ocean(ocean);
+        s.r.set_time(0.0);
+        s.draw();
+        seen[with] = mean_center(s.target.read_rgba(), Stage::kSize);
+    }
+    return {seen[1][0] - seen[0][0], seen[1][1] - seen[0][1], seen[1][2] - seen[0][2]};
+}
+
+// See-through water: a yellow part shows just under the surface and fades out with depth, red before green,
+// the sooner the lower the clarity; with `transparent` off nothing of it shows.
+void test_submerged_part_fades_with_depth(NativeDevice &dev) {
+    OceanDesc ocean;
+    ocean.enabled = true;
+    ocean.wind_speed = 5.0f;
+    const auto at2 = submerged_contrast(dev, 2.0f, ocean);
+    const auto at10 = submerged_contrast(dev, 10.0f, ocean);
+    const auto at30 = submerged_contrast(dev, 30.0f, ocean);
+    CHECK(at2[0] > 60 && at2[1] > 40);
+    CHECK(at10[1] > 15);         // a leg shows its first ten metres at the default clarity
+    CHECK(at10[1] > at10[0]);    // yellow has turned green on the way
+    CHECK(at10[0] < at2[0] / 2); // and faded
+    CHECK(std::fabs(at30[0]) < 4 && std::fabs(at30[1]) < 6);
+
+    ocean.clarity = 50.0f;
+    const auto clear = submerged_contrast(dev, 10.0f, ocean);
+    ocean.clarity = 8.0f;
+    const auto murky = submerged_contrast(dev, 10.0f, ocean);
+    CHECK(clear[1] > at10[1] + 10 && at10[1] > murky[1] + 10);
+
+    ocean.clarity = 25.0f;
+    ocean.transparent = false;
+    const auto opaque = submerged_contrast(dev, 2.0f, ocean);
+    CHECK(opaque[0] == 0 && opaque[1] == 0 && opaque[2] == 0);
+}
+
+// The water's refraction must not pull what stands in front of it into the water beside it: a red post
+// entirely above the surface leaves every pixel it does not cover as it was.
+void test_refraction_leaves_parts_above_the_water_alone(NativeDevice &dev) {
+    std::vector<uint8_t> image[2][2]; // [transparent][with the post]
+    for (int transparent = 0; transparent < 2; ++transparent)
+        for (int with = 0; with < 2; ++with) {
+            Stage s(dev, 20.0f);
+            const Mat4 view = look_at({0, -25, 12}, {0, 0, 0}, {0, 0, 1});
+            const Mat4 proj = perspective_proj(50.0f, 1.0f, 0.1f, 300.0f);
+            s.r.set_camera(view.data(), proj.data(), false);
+            if (with)
+                add_quad(s.r, {-1, 0, 2, 1, 0, 2, 1, 0, 20, -1, 0, 20}, {1, 0, 0, 1});
+            OceanDesc ocean;
+            ocean.enabled = true;
+            ocean.wind_speed = 12.0f; // steep enough waves to bend the view a good deal
+            ocean.reflections = false;
+            ocean.transparent = transparent != 0;
+            s.r.set_ocean(ocean);
+            s.r.set_time(0.0);
+            s.draw();
+            image[transparent][with] = s.target.read_rgba();
+        }
+    int covered = 0, stray = 0;
+    for (size_t i = 0; i < image[0][0].size(); i += 4) {
+        auto differs = [&](int t) {
+            for (int k = 0; k < 3; ++k)
+                if (std::abs(int(image[t][1][i + k]) - int(image[t][0][i + k])) > 1)
+                    return true;
+            return false;
+        };
+        covered += differs(0);
+        stray += differs(1) && !differs(0);
+    }
+    CHECK(covered > 50);
+    CHECK(stray == 0);
+}
+
+// The frame is split around the water only while there is water: with it off, before or after it was on, at
+// the first size or back from another, HDR or not, the image is the same to the byte. What is drawn after the
+// water (a see-through part) still blends over it.
+void test_ocean_off_leaves_the_frame_alone(NativeDevice &dev) {
+    for (bool hdr : {false, true}) {
+        Stage s(dev, 20.0f);
+        add_quad(s.r, {-15, -15, -3, 0, -15, -3, 0, 15, -3, -15, 15, -3}, {1, 0.8f, 0, 1});
+        add_quad(s.r, {-15, 5, 3, 15, 5, 3, 15, 15, 3, -15, 15, 3}, {1, 0, 0, 0.5f}, kTransparent);
+        PostSettings post;
+        post.hdr = hdr;
+        s.r.set_post(post);
+        s.draw();
+        const auto before = s.target.read_rgba();
+        OceanDesc ocean;
+        ocean.enabled = true;
+        s.r.set_ocean(ocean);
+        s.r.set_time(0.0);
+        s.draw();
+        const uint32_t mid = Stage::kSize / 2;
+        const auto pane = s.at(mid + 40, mid - 32), water = s.at(mid + 40, mid + 32);
+        CHECK(pane[0] > water[0] + 20);
+        // Another size and back, with the water on.
+        OffscreenTarget small(dev, 40, 40);
+        s.r.render(small.view(), 40, 40);
+        s.draw();
+        ocean.enabled = false;
+        s.r.set_ocean(ocean);
+        s.r.set_background(10 / 255.0f, 20 / 255.0f, 30 / 255.0f); // turning it off resets the background
+        s.draw();
+        CHECK(s.target.read_rgba() == before);
+    }
+}
+
+// The GPU-culled frame (2M+ triangles) goes through the same split: a finely meshed plate under the water
+// looks like the same plate made of two triangles.
+void test_gpu_culled_frame_sees_through_the_water(NativeDevice &dev) {
+    const int n = 1010; // 2 x 1010 x 1010 triangles, just over the GPU culling threshold
+    const std::array<float, 4> yellow{1, 1, 0, 1};
+    std::vector<uint8_t> image[2];
+    for (int fine = 0; fine < 2; ++fine) {
+        Stage s(dev, 20.0f);
+        if (fine) {
+            std::vector<float> positions;
+            std::vector<uint32_t> indices;
+            for (int j = 0; j <= n; ++j)
+                for (int i = 0; i <= n; ++i)
+                    positions.insert(positions.end(), {-10 + 20.0f * i / n, -10 + 20.0f * j / n, -3});
+            for (int j = 0; j < n; ++j)
+                for (int i = 0; i < n; ++i) {
+                    const uint32_t a = j * (n + 1) + i, b = a + 1, c = a + n + 1, d = c + 1;
+                    indices.insert(indices.end(), {a, b, d, a, d, c});
+                }
+            GeometryDesc g;
+            g.positions = positions.data();
+            g.vertex_count = positions.size() / 3;
+            g.indices = indices.data();
+            g.index_count = indices.size();
+            InstanceDesc d;
+            d.color = yellow;
+            d.flags = kUnlit | kDoubleSided;
+            s.r.set_instance(s.r.add_instance(s.r.add_geometry(g)), d);
+        } else {
+            add_quad(s.r, {-10, -10, -3, 10, -10, -3, 10, 10, -3, -10, 10, -3}, yellow);
+        }
+        OceanDesc ocean;
+        ocean.enabled = true;
+        s.r.set_ocean(ocean);
+        s.r.set_time(0.0);
+        s.draw();
+        s.draw(); // the second frame is the one that culls against the first
+        image[fine] = s.target.read_rgba();
+        if (!fine)
+            continue;
+        RenderStats stats;
+        bool done = false;
+        s.r.read_cull_stats([&](const RenderStats &st) {
+            stats = st;
+            done = true;
+        });
+        while (!done)
+            dev.process_events();
+        CHECK(stats.gpu_culled);
+    }
+    int wrong = 0;
+    for (size_t i = 0; i < image[0].size(); ++i)
+        wrong += std::abs(int(image[0][i]) - int(image[1][i])) > 6;
+    CHECK(wrong < 40); // a few samples on the plate's edge
+    const auto c = mean_center(image[1], Stage::kSize);
+    CHECK(c[0] > c[2] && c[1] > c[2]); // and yellow is what shows
+}
+
 // Renderer::set_ocean sanitizes bad input instead of crashing or hanging the simulation.
 void test_bad_input_does_not_crash(NativeDevice &dev) {
     Stage s(dev, 50.0f);
@@ -357,6 +560,10 @@ int main() {
     test_reflections_on_off_and_empty_scene(*dev);
     test_level_update_while_enabled_moves_the_water(*dev);
     test_ocean_enables_environment_after_routine_set_background(*dev);
+    test_submerged_part_fades_with_depth(*dev);
+    test_refraction_leaves_parts_above_the_water_alone(*dev);
+    test_ocean_off_leaves_the_frame_alone(*dev);
+    test_gpu_culled_frame_sees_through_the_water(*dev);
     test_bad_input_does_not_crash(*dev);
     std::printf("%d checks, %d failed\n", checks, failures);
     return failures ? 1 : 0;
