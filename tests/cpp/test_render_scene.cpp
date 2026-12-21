@@ -2125,7 +2125,10 @@ void test_weathering_detail(NativeDevice &dev) {
 // grey AND dark -- "Unpainted steel"'s own mill-scale tone, the brief's own hull-interior reference photo
 // -- reads a clear rust cast even with no waterline or underside nearby at all (both plates here are far
 // from the camera too, isolating this from the close-range seam/chip/unevenness terms). An ordinary
-// bright, saturated paint colour at the very same position is not mistaken for it.
+// bright, saturated paint colour at the very same position is not mistaken for it. The steel colour below
+// is "Unpainted steel"'s own hex (#767a78) as a painted structure's colour actually reaches the shader --
+// un-gamma-decoded (fs_main's FLAG_COLORS_SRGB path is never set for paint, see sceneSync.ts) -- not a
+// linear-light guess, so this pins the real threshold calibration, not just "some dark grey".
 void test_weathering_unpainted_steel(NativeDevice &dev) {
     Stage s(dev, -4, 4, -4, 4);
     // A real (not clipped-away) ~200 m view: the default orthographic Stage's own far plane (100) would
@@ -2133,7 +2136,7 @@ void test_weathering_unpainted_steel(NativeDevice &dev) {
     // kViewFar (50 km) leaves it comfortably visible.
     s.perspective(10, 30, kViewNear, kViewFar);
     s.plane_z = -190.0f;
-    const uint32_t steel = add_rect(s.r, -3.9f, -3.9f, -0.1f, 3.9f, -190.0f, {0.18f, 0.19f, 0.185f, 1}, 0);
+    const uint32_t steel = add_rect(s.r, -3.9f, -3.9f, -0.1f, 3.9f, -190.0f, {0.4627f, 0.4784f, 0.4706f, 1}, 0);
     const uint32_t paint = add_rect(s.r, 0.1f, -3.9f, 3.9f, 3.9f, -190.0f, {0.95f, 0.75f, 0.05f, 1}, 0);
     for (uint32_t id : {steel, paint}) {
         InstanceDesc d = s.r.instance_desc(id);
@@ -2159,8 +2162,11 @@ void test_weathering_unpainted_steel(NativeDevice &dev) {
     const auto steel_on = s.at(-2.0f, 0.0f);
     const auto paint_on = s.at(2.0f, 0.0f);
 
-    CHECK(steel_on[0] > steel_off[0] + 8);  // a clear rust shift its own authored (equal-channel) colour had not
-    CHECK(steel_on[0] > steel_on[2] + 10);  // red pulled up over blue: a warm cast, not just a darkening
+    // Rust (0.35, 0.19, 0.09) is a touch darker than this near-grey steel in red, clearly darker in green
+    // and darkest of all in blue -- so mixing toward it widens red-over-blue into a clear warm cast, even
+    // though every channel itself drops a little (this is a stain, not a brightening).
+    CHECK(steel_on[0] - steel_on[2] > steel_off[0] - steel_off[2] + 15);
+    CHECK(steel_on[0] > steel_on[2] + 10);  // red over blue: a warm cast, not just a darkening
     CHECK(std::abs(paint_on[0] - paint_off[0]) <= 4);  // the bright paint is not pulled toward rust the same way
     CHECK(std::abs(paint_on[2] - paint_off[2]) <= 4);
 }

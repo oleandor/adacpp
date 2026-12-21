@@ -1070,8 +1070,13 @@ fn realistic_surface(seed: vec3<f32>, world: vec3<f32>, n: vec3<f32>, rgb_in: ve
         let minc = min(rgb_in.r, min(rgb_in.g, rgb_in.b));
         let sat = (maxc - minc) / max(maxc, 0.001);
         let greyish = 1.0 - smoothstep(0.08, 0.22, sat);
+        // A painted structure's colour reaches here un-gamma-decoded (sceneSync.ts never sets a batched
+        // mesh's VertexColorsSrgb flag for paint, so FLAG_COLORS_SRGB is off and fs_main skips
+        // srgb_to_linear for it) -- so `value`'s own threshold is calibrated against that same raw 0..1
+        // space: "Unpainted steel" (#767a78) reads ~0.47 there, RAL 7040 grey (#9fa3a7) ~0.64, RAL 7035
+        // light grey (#d2d3d4) ~0.82 -- comfortably apart.
         let value = (rgb_in.r + rgb_in.g + rgb_in.b) / 3.0;
-        let darkish = 1.0 - smoothstep(0.18, 0.28, value);
+        let darkish = 1.0 - smoothstep(0.5, 0.58, value);
         let bare_steel_like = greyish * darkish;
         let rust_patch = hash3(floor(world * 0.5) + seed + vec3<f32>(77.0, 0.0, 0.0));
         let mottle = 0.7 + 0.3 * rust_patch;
