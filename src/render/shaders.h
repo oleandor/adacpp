@@ -1051,11 +1051,33 @@ fn realistic_surface(seed: vec3<f32>, world: vec3<f32>, n: vec3<f32>, rgb_in: ve
             clamp(below_water * 0.6 + near_water * 0.4 + underside * 0.5 + streak * 0.15, 0.0, 1.0) * weathering_strength;
         // A rust-coloured stain, not just a darkening: real run-off below a fixture or at the waterline
         // picks up an orange-brown tint, strongest exactly where it would actually collect (underside/near-
-        // water), not evenly over the whole darkened area.
+        // water) -- unchanged from before (`position_rust_amount`, its own 0.35 blend).
         let rust_color = vec3<f32>(0.35, 0.19, 0.09);
-        let rust_amount = clamp(near_water * 0.7 + underside * 0.5, 0.0, 1.0) * weathering_strength;
-        rgb = mix(rgb * (1.0 - weather * 0.5), rust_color, rust_amount * 0.35);
+        let position_rust_amount = clamp(near_water * 0.7 + underside * 0.5, 0.0, 1.0) * weathering_strength;
+        rgb = mix(rgb * (1.0 - weather * 0.5), rust_color, position_rust_amount * 0.35);
         rough = clamp(rough + weather * 0.3, 0.0, 1.0);
+
+        // Unpainted/bare steel -- the brief's own hull-interior photo -- has no paint film to protect it at
+        // all, so it picks up a strong rust cast everywhere, not only at the positions a painted structure's
+        // run-off would reach: a SEPARATE, much stronger layer on top of the above, that only ever applies
+        // to a base colour both close to grey (`greyish`, from how little its channels spread) AND dark
+        // (`darkish`, the "Unpainted steel" preset's own mill-scale tone) -- narrow enough that an ordinary
+        // painted grey (lighter RAL greys included) is not mistaken for it, and zero for any other paint, so
+        // it cannot dilute `position_rust_amount`'s own above/below-water contrast on a painted structure. A
+        // coarse per-metre mottling (`rust_patch`) keeps it blotchy (0.7..1.0: always clearly rusty, never
+        // washed out to nothing by wherever this noise happens to land), not an even wash.
+        let maxc = max(rgb_in.r, max(rgb_in.g, rgb_in.b));
+        let minc = min(rgb_in.r, min(rgb_in.g, rgb_in.b));
+        let sat = (maxc - minc) / max(maxc, 0.001);
+        let greyish = 1.0 - smoothstep(0.08, 0.22, sat);
+        let value = (rgb_in.r + rgb_in.g + rgb_in.b) / 3.0;
+        let darkish = 1.0 - smoothstep(0.18, 0.28, value);
+        let bare_steel_like = greyish * darkish;
+        let rust_patch = hash3(floor(world * 0.5) + seed + vec3<f32>(77.0, 0.0, 0.0));
+        let mottle = 0.7 + 0.3 * rust_patch;
+        let bare_rust_amount = bare_steel_like * weathering_strength;
+        rgb = mix(rgb, rust_color, clamp(bare_rust_amount, 0.0, 1.0) * 0.6 * mottle);
+        rough = clamp(rough + bare_rust_amount * 0.3, 0.0, 1.0);
 
         // Fine surface detail: present at any distance in principle, but only worth its own cost (and only
         // reads as anything but noise) close up -- a far view fading it to 0 keeps the distance photos'
@@ -1068,19 +1090,43 @@ fn realistic_surface(seed: vec3<f32>, world: vec3<f32>, n: vec3<f32>, rgb_in: ve
             rgb = rgb * (1.0 - seam_mask * 0.35);
             rough = clamp(rough + seam_mask * 0.2, 0.0, 1.0);
 
-            // Touch-up patches: coarse (~7 m) blocky brightness variation -- a patch is a discrete
-            // repainted rectangle, not a smooth gradient, so a quantized cell (not interpolated noise) is
-            // the more faithful shape here. Grain: a finer, per-fragment version of the same idea.
+            // Touch-up patches: coarse (~7 m) blocky brightness AND colour variation -- a patch is a
+            // discrete repainted rectangle (not quite the same colour), not a smooth gradient, so a
+            // quantized cell (not interpolated noise) is the more faithful shape here. Grain: a finer,
+            // per-fragment version of the same idea. Both scale well past the original subtle pass so
+            // Weathered clearly reads as patchy, not just a flat tint shift; Normal (a lower
+            // weathering_strength) is milder, Clean (near 0) is unaffected.
             let patch_noise = hash3(floor(world * 0.14) + seed + vec3<f32>(50.0, 0.0, 0.0));
+            let patch_tint_noise = hash3(floor(world * 0.14) + seed + vec3<f32>(61.0, 0.0, 0.0));
             let grain = hash3(world * 2.0 + seed);
-            let uneven = ((patch_noise - 0.5) * 0.18 + (grain - 0.5) * 0.06) * weathering_strength * detail_fade;
+            let uneven = ((patch_noise - 0.5) * 0.4 + (grain - 0.5) * 0.14) * weathering_strength * detail_fade;
             rgb = rgb * (1.0 + uneven);
+            // A fraction of those same patches read as an actual touch-up: tinted slightly toward rust/
+            // bare steel, not just brighter/darker.
+            let touchup = smoothstep(0.82, 0.94, patch_tint_noise) * weathering_strength * detail_fade;
+            rgb = mix(rgb, mix(rgb, rust_color, 0.5), touchup);
 
-            // A sparse paint chip at a seam/corner (bare steel showing through): rare (the top ~1.2% of a
-            // per-cluster hash), and only within a couple of centimetres of a seam line (edges/corners wear
-            // first), scaled by weathering_strength like every other detail term here.
+            // Rust run-off below a seam or edge: reads as "how far below the nearest seam above this point"
+            // using world Z as the vertical axis, so only on a mostly-VERTICAL face (a wall, a leg: `vertical`,
+            // from how little of its normal points along Z) -- a horizontal deck or plate has no such seam
+            // axis to run off below at all, and skips this term entirely (0 there, not a stray streak at
+            // whatever height its own flat seam grid happens to sit at). A streak fades over within about a
+            // metre and a half, the same way real run-off does not travel far from its edge.
+            let vertical = 1.0 - abs(n.z);
+            let seam_spacing = 2.6;
+            let above_lower_seam = fract(world.z / seam_spacing) * seam_spacing;
+            let below_upper_seam = seam_spacing - above_lower_seam;
+            let seam_run_off = (1.0 - smoothstep(0.0, 1.5, below_upper_seam)) * streak * vertical;
+            let streak_amount = seam_run_off * weathering_strength * detail_fade;
+            rgb = mix(rgb, rust_color, streak_amount * 0.55);
+            rough = clamp(rough + streak_amount * 0.25, 0.0, 1.0);
+
+            // A paint chip at a seam/corner (bare steel showing through): how common one is scales with
+            // weathering_strength itself (Clean: almost never: Weathered: clearly present at close range),
+            // and only within a few centimetres of a seam line (edges/corners wear first).
             let chip_noise = hash3(floor(world * 3.0) + seed + vec3<f32>(99.0, 0.0, 0.0));
-            let chip = step(0.988, chip_noise) * (1.0 - smoothstep(0.0, 0.2, seam.y));
+            let chip_threshold = 1.0 - 0.09 * weathering_strength;
+            let chip = step(chip_threshold, chip_noise) * (1.0 - smoothstep(0.0, 0.3, seam.y));
             let bare_steel = vec3<f32>(0.5, 0.5, 0.47);
             let chip_mix = chip * weathering_strength * detail_fade;
             rgb = mix(rgb, bare_steel, chip_mix);

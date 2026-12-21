@@ -2121,6 +2121,50 @@ void test_weathering_detail(NativeDevice &dev) {
     CHECK(std::abs(far_on_seam[1] - far_midpoint[1]) <= 2);
 }
 
+// Unpainted/bare steel (shaders.h's realistic_surface, its `bare_steel_like` term): a base colour close to
+// grey AND dark -- "Unpainted steel"'s own mill-scale tone, the brief's own hull-interior reference photo
+// -- reads a clear rust cast even with no waterline or underside nearby at all (both plates here are far
+// from the camera too, isolating this from the close-range seam/chip/unevenness terms). An ordinary
+// bright, saturated paint colour at the very same position is not mistaken for it.
+void test_weathering_unpainted_steel(NativeDevice &dev) {
+    Stage s(dev, -4, 4, -4, 4);
+    // A real (not clipped-away) ~200 m view: the default orthographic Stage's own far plane (100) would
+    // clip geometry this far out, so this test uses a perspective one instead, wide enough that
+    // kViewFar (50 km) leaves it comfortably visible.
+    s.perspective(10, 30, kViewNear, kViewFar);
+    s.plane_z = -190.0f;
+    const uint32_t steel = add_rect(s.r, -3.9f, -3.9f, -0.1f, 3.9f, -190.0f, {0.18f, 0.19f, 0.185f, 1}, 0);
+    const uint32_t paint = add_rect(s.r, 0.1f, -3.9f, 3.9f, 3.9f, -190.0f, {0.95f, 0.75f, 0.05f, 1}, 0);
+    for (uint32_t id : {steel, paint}) {
+        InstanceDesc d = s.r.instance_desc(id);
+        d.metalness = 0.0f;
+        d.roughness = 0.5f;
+        s.r.set_instance(id, d);
+    }
+    s.r.set_lighting(0.6f, 1.0f);
+    AppearanceDesc ap;
+    ap.realistic = true;
+    ap.jitter_strength = 0.0f;
+    ap.waterline_z = -1000.0f;
+
+    ap.weathering_strength = 0.0f;
+    s.r.set_appearance(ap);
+    s.draw();
+    const auto steel_off = s.at(-2.0f, 0.0f);
+    const auto paint_off = s.at(2.0f, 0.0f);
+
+    ap.weathering_strength = 1.0f;
+    s.r.set_appearance(ap);
+    s.draw();
+    const auto steel_on = s.at(-2.0f, 0.0f);
+    const auto paint_on = s.at(2.0f, 0.0f);
+
+    CHECK(steel_on[0] > steel_off[0] + 8);  // a clear rust shift its own authored (equal-channel) colour had not
+    CHECK(steel_on[0] > steel_on[2] + 10);  // red pulled up over blue: a warm cast, not just a darkening
+    CHECK(std::abs(paint_on[0] - paint_off[0]) <= 4);  // the bright paint is not pulled toward rust the same way
+    CHECK(std::abs(paint_on[2] - paint_off[2]) <= 4);
+}
+
 // Sun shadows (effects.h AppearanceDesc::shadows / renderer.cpp's cascaded shadow maps): a raised plate
 // casts a visible shadow onto a lower one, lands exactly where the renderer's own sun direction
 // (fx::ocean_sun_direction, the same one shadow_factor() lights from) says it must; off in engineering
@@ -2528,6 +2572,7 @@ int main() {
     test_environment(*dev);
     test_appearance(*dev);
     test_weathering_detail(*dev);
+    test_weathering_unpainted_steel(*dev);
     test_shadows(*dev);
     test_shadows_empty_scene(*dev);
     test_lighting_presets(*dev);
