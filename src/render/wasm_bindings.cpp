@@ -328,7 +328,8 @@ public:
     void set_ocean(emscripten::val settings) {
         renderer_->set_ocean(ocean_from_json(to_json(settings)));
     }
-    // {realistic, jitterStrength, weatheringStrength, waterlineZ}; sanitized (fx::sanitize_appearance).
+    // {realistic, jitterStrength, weatheringStrength, waterlineZ, orangePeelStrength, shadows,
+    // highQualityShadows, sunElevation, sunAzimuth, sunColor, overcast}; sanitized (fx::sanitize_appearance).
     void set_appearance(emscripten::val settings) {
         renderer_->set_appearance(appearance_from_json(to_json(settings)));
     }
@@ -374,6 +375,17 @@ public:
     // finish over the instance's own roughness; `roughness` < 0 clears the override.
     void set_segment_finish(uint32_t instance, uintptr_t segments, uint32_t count, float roughness) {
         renderer_->set_segment_finish(instance, ptr<uint32_t>(segments), count, roughness);
+    }
+    // A JS ARRAY of SteelMaterial objects (glb_effects.h's steel_materials_from_json), replacing the whole
+    // table: {color: [r, g, b] (linear), roughness, orangePeel, weatheringBias, rustBias, unpainted}.
+    void set_steel_materials(emscripten::val settings) {
+        const std::vector<SteelMaterial> materials = steel_materials_from_json(to_json(settings));
+        renderer_->set_steel_materials(materials.data(), materials.size());
+    }
+    // `count` segment indices (u32) in the heap take their colour/roughness/orange-peel/weathering from
+    // `materials[materialIndex]` (set_steel_materials); `materialIndex` < 0 clears the override.
+    void set_segment_material(uint32_t instance, uintptr_t segments, uint32_t count, int32_t material_index) {
+        renderer_->set_segment_material(instance, ptr<uint32_t>(segments), count, material_index);
     }
     uint32_t add_emitter() {
         return renderer_->add_emitter();
@@ -915,6 +927,8 @@ EMSCRIPTEN_BINDINGS(adacpp_render) {
         .function("setInstanceEmissive", &WebRenderer::set_instance_emissive)
         .function("setSegmentEmissive", &WebRenderer::set_segment_emissive)
         .function("setSegmentFinish", &WebRenderer::set_segment_finish)
+        .function("setSteelMaterials", &WebRenderer::set_steel_materials)
+        .function("setSegmentMaterial", &WebRenderer::set_segment_material)
         .function("addEmitter", &WebRenderer::add_emitter)
         .function("setEmitter", &WebRenderer::set_emitter)
         .function("removeEmitter", &WebRenderer::remove_emitter)

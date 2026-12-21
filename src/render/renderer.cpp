@@ -20,23 +20,25 @@ namespace adacpp::render {
 
 namespace {
 
-constexpr uint32_t kHasMorph = 1u << 6;         // internal: set when the instance's geometry carries a morph target
-constexpr uint32_t kAnySegHidden = 1u << 7;     // internal: >= 1 segment of the instance is hidden
-constexpr uint32_t kConeOk = 1u << 9;           // internal: cone culling is exact for this instance (GPU culling)
-constexpr uint32_t kSegmentOpen = 1u << 2;      // internal: a segment state flag, SEGMENT_OPEN in the shader
-constexpr uint32_t kPoints = 1u << 10;          // internal: a points instance, for vs_wide
-constexpr uint32_t kDashed = 1u << 13;          // internal: a dashed lines instance (material.y dash, .z gap)
-constexpr size_t kInstanceBytes = 144;          // WGSL `Instance`
-constexpr size_t kFrameBytes = 864;              // WGSL `Frame` (832 + `appearance` + `sun_color_overcast`)
-constexpr size_t kRampBytes = 48;               // WGSL `Ramp`
-constexpr size_t kRampSlots = 256;              // slot 0 = none, then Renderer::kMaxEmissiveRamps
-constexpr uint32_t kFxLinear = 1u, kFxIbl = 2u; // WGSL FX_* flags
-constexpr size_t kItemWords = 16;               // WGSL `Item` (cull shader)
-constexpr size_t kCullFrameBytes = 208;         // WGSL `CullFrame`
-constexpr size_t kSpriteBytes = 64;             // WGSL `Sprite`
-constexpr size_t kSpriteFrameBytes = 240;       // WGSL `SpriteFrame`
-constexpr size_t kQuadBytes = 96;               // WGSL `Quad`
-constexpr size_t kCounters = 8;                 // cull counters, see kCullWGSL
+constexpr uint32_t kHasMorph = 1u << 6;     // internal: set when the instance's geometry carries a morph target
+constexpr uint32_t kAnySegHidden = 1u << 7; // internal: >= 1 segment of the instance is hidden
+constexpr uint32_t kConeOk = 1u << 9;       // internal: cone culling is exact for this instance (GPU culling)
+constexpr uint32_t kSegmentOpen = 1u << 2;  // internal: a segment state flag, SEGMENT_OPEN in the shader
+constexpr uint32_t kPoints = 1u << 10;      // internal: a points instance, for vs_wide
+constexpr uint32_t kDashed = 1u << 13;      // internal: a dashed lines instance (material.y dash, .z gap)
+constexpr size_t kInstanceBytes = 144;      // WGSL `Instance`
+constexpr size_t kFrameBytes = 880;         // WGSL `Frame` (864 + `appearance2`)
+constexpr size_t kRampBytes = 48;           // WGSL `Ramp`
+constexpr size_t kRampSlots = 256;          // slot 0 = none, then Renderer::kMaxEmissiveRamps
+constexpr size_t kMaterialBytes = 32;       // WGSL `SteelMaterial` (2 x vec4)
+constexpr size_t kMaterialSlots = kMaxSteelMaterials; // effects.h; no "slot 0 = none" here, see kSegmentMaterial
+constexpr uint32_t kFxLinear = 1u, kFxIbl = 2u;       // WGSL FX_* flags
+constexpr size_t kItemWords = 16;                     // WGSL `Item` (cull shader)
+constexpr size_t kCullFrameBytes = 208;               // WGSL `CullFrame`
+constexpr size_t kSpriteBytes = 64;                   // WGSL `Sprite`
+constexpr size_t kSpriteFrameBytes = 240;             // WGSL `SpriteFrame`
+constexpr size_t kQuadBytes = 96;                     // WGSL `Quad`
+constexpr size_t kCounters = 8;                       // cull counters, see kCullWGSL
 // Two-pass occlusion culling costs ~0.35 ms a frame where nothing is hidden (an extra render pass, the
 // multisampled targets stored and reloaded, the depth pyramid) and saves tens of ms where most of a big
 // model is (a 62M-triangle crane: 93 -> 17 ms). Below this many triangles the CPU culls instead.
@@ -450,18 +452,18 @@ struct DeviceCache {
     }
 
     explicit DeviceCache(WGPUDevice dev) : device(dev) {
-        // Group 0: frame, instances, segment states, visible clusters, emissive ramps.
-        WGPUBindGroupLayoutEntry fe[5] = {WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT, WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT,
+        // Group 0: frame, instances, segment states, visible clusters, emissive ramps, steel materials.
+        WGPUBindGroupLayoutEntry fe[6] = {WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT, WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT,
                                           WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT, WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT,
-                                          WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT};
-        for (uint32_t i = 0; i < 5; ++i) {
+                                          WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT, WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT};
+        for (uint32_t i = 0; i < 6; ++i) {
             fe[i].binding = i;
             fe[i].visibility = i == 0 ? (WGPUShaderStage_Vertex | WGPUShaderStage_Fragment) : WGPUShaderStage_Vertex;
             fe[i].buffer.type = i == 0 ? WGPUBufferBindingType_Uniform : WGPUBufferBindingType_ReadOnlyStorage;
         }
         WGPUBindGroupLayoutDescriptor fd = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
         fd.label = sv("adacpp.frame_layout");
-        fd.entryCount = 5;
+        fd.entryCount = 6;
         fd.entries = fe;
         frame_layout.reset(wgpuDeviceCreateBindGroupLayout(device, &fd));
 
@@ -523,8 +525,7 @@ struct DeviceCache {
         shd.entries = se;
         shadow_layout.reset(wgpuDeviceCreateBindGroupLayout(device, &shd));
 
-        WGPUBindGroupLayout layouts[4] = {frame_layout.get(), geom_layout.get(), env_layout.get(),
-                                          shadow_layout.get()};
+        WGPUBindGroupLayout layouts[4] = {frame_layout.get(), geom_layout.get(), env_layout.get(), shadow_layout.get()};
         WGPUPipelineLayoutDescriptor pd = WGPU_PIPELINE_LAYOUT_DESCRIPTOR_INIT;
         pd.label = sv("adacpp.pipeline_layout");
         pd.bindGroupLayoutCount = 4;
@@ -1133,6 +1134,8 @@ struct Renderer::Impl {
         std::vector<uint32_t> segstate; // 2 per segment
         std::vector<uint8_t> seg_ramp;  // per segment: its own emissive ramp slot (0 = none), see set_segment_emissive
         std::vector<uint8_t> seg_rough; // per segment: its own roughness + 1 (0 = none), see set_segment_finish
+        std::vector<uint8_t> seg_material;   // per segment: its own SteelMaterial table slot + 1 (0 = none),
+                                             // see set_segment_material
         std::vector<uint8_t> cluster_hidden; // per cluster (only allocated when any_seg_hidden)
         bool any_seg_hidden = false;
         bool cluster_hidden_dirty = false;
@@ -1306,6 +1309,12 @@ struct Renderer::Impl {
     std::vector<std::unique_ptr<EmitterDesc>> emitters;
     BufferRef ramps_buf;
     bool ramps_dirty = true;
+    // The SteelMaterial table (effects.h, Renderer::set_steel_materials): a flat slot array, unlike `ramps`
+    // there is no "slot 0 = none" -- kSegmentMaterial itself (segstate) says whether a segment's index is
+    // live at all, so every slot here is a real material.
+    std::vector<SteelMaterial> materials;
+    BufferRef materials_buf;
+    bool materials_dirty = true;
     std::unique_ptr<detail::Environment> environment;
     std::unique_ptr<detail::PostChain> post_chain; // made when HDR is first switched on
     std::unique_ptr<detail::Particles> particles;  // made when the first emitter is drawn
@@ -1345,6 +1354,8 @@ struct Renderer::Impl {
         ocean_sys = std::make_unique<detail::Ocean>(device, queue, cache->frame_layout.get(), environment->layout());
         ramps_buf =
             make_buffer(kRampSlots * kRampBytes, WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst, "adacpp.ramps");
+        materials_buf = make_buffer(kMaterialSlots * kMaterialBytes, WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst,
+                                    "adacpp.steel_materials");
         dummy = make_buffer(16, WGPUBufferUsage_Storage, "adacpp.dummy");
         frame_buf = make_buffer(kFrameBytes, WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst, "adacpp.frame");
         reflect_frame_buf =
@@ -1505,10 +1516,10 @@ struct Renderer::Impl {
     }
 
     BindGroupRef make_frame_bind(WGPUBuffer frame, WGPUBuffer vis, const char *label) {
-        WGPUBindGroupEntry e[5] = {WGPU_BIND_GROUP_ENTRY_INIT, WGPU_BIND_GROUP_ENTRY_INIT, WGPU_BIND_GROUP_ENTRY_INIT,
-                                   WGPU_BIND_GROUP_ENTRY_INIT, WGPU_BIND_GROUP_ENTRY_INIT};
-        WGPUBuffer bufs[5] = {frame, instance_buf.get(), segstate_buf.get(), vis, ramps_buf.get()};
-        for (uint32_t i = 0; i < 5; ++i) {
+        WGPUBindGroupEntry e[6] = {WGPU_BIND_GROUP_ENTRY_INIT, WGPU_BIND_GROUP_ENTRY_INIT, WGPU_BIND_GROUP_ENTRY_INIT,
+                                   WGPU_BIND_GROUP_ENTRY_INIT, WGPU_BIND_GROUP_ENTRY_INIT, WGPU_BIND_GROUP_ENTRY_INIT};
+        WGPUBuffer bufs[6] = {frame, instance_buf.get(), segstate_buf.get(), vis, ramps_buf.get(), materials_buf.get()};
+        for (uint32_t i = 0; i < 6; ++i) {
             e[i].binding = i;
             e[i].buffer = bufs[i];
             e[i].size = wgpuBufferGetSize(bufs[i]);
@@ -1516,7 +1527,7 @@ struct Renderer::Impl {
         WGPUBindGroupDescriptor d = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
         d.label = sv(label);
         d.layout = cache->frame_layout.get();
-        d.entryCount = 5;
+        d.entryCount = 6;
         d.entries = e;
         return BindGroupRef(wgpuDeviceCreateBindGroup(device, &d));
     }
@@ -2227,6 +2238,27 @@ struct Renderer::Impl {
         ramps_dirty = false;
     }
 
+    // Packs the SteelMaterial table (effects.h) into the WGSL `SteelMaterial` layout: x/y/z = colour (linear
+    // RGB), w = unpainted (0/1); then x = roughness, y = orange_peel, z = weathering_bias, w = rust_bias.
+    void upload_materials() {
+        std::vector<float> data(kMaterialSlots * kMaterialBytes / 4, 0.0f);
+        const size_t n = std::min(materials.size(), kMaterialSlots);
+        for (size_t i = 0; i < n; ++i) {
+            const SteelMaterial &m = materials[i];
+            float *o = data.data() + i * (kMaterialBytes / 4);
+            o[0] = m.color[0];
+            o[1] = m.color[1];
+            o[2] = m.color[2];
+            o[3] = m.unpainted ? 1.0f : 0.0f;
+            o[4] = m.roughness;
+            o[5] = m.orange_peel;
+            o[6] = m.weathering_bias;
+            o[7] = m.rust_bias;
+        }
+        wgpuQueueWriteBuffer(queue, materials_buf.get(), 0, data.data(), data.size() * 4);
+        materials_dirty = false;
+    }
+
     void append_segstate(Instance *inst, std::vector<uint32_t> &out) {
         const size_t at = out.size();
         out.insert(out.end(), inst->segstate.begin(), inst->segstate.end());
@@ -2236,13 +2268,17 @@ struct Renderer::Impl {
         // open surface (SEGMENT_OPEN).
         for (size_t s = 0; 2 * s + 1 < inst->segstate.size(); ++s) {
             uint32_t &flags = out[at + 2 * s + 1];
-            flags &= ~(0xff00u | kSegmentOpen | kSegmentFinish | 0xff000000u);
+            flags &= ~(0xff00u | kSegmentOpen | kSegmentFinish | kSegmentMaterial | 0x00ff0000u | 0xff000000u);
             if (s < open.size() && open[s])
                 flags |= kSegmentOpen;
             if (s < inst->seg_ramp.size() && inst->seg_ramp[s] && ramp_slot(inst->seg_ramp[s] - 1u))
                 flags |= uint32_t(inst->seg_ramp[s]) << 8;
             if (s < inst->seg_rough.size() && inst->seg_rough[s])
                 flags |= kSegmentFinish | (uint32_t(inst->seg_rough[s] - 1) << 24);
+            // A SteelMaterial table slot (Renderer::set_segment_material), bits 16..23: always wins over the
+            // colour override and kSegmentFinish above when present (shaders.h's shade_vertex_at).
+            if (s < inst->seg_material.size() && inst->seg_material[s])
+                flags |= kSegmentMaterial | (uint32_t(inst->seg_material[s] - 1) << 16);
         }
         inst->seg_dirty = false;
     }
@@ -2438,6 +2474,9 @@ struct Renderer::Impl {
         frame[213] = appearance.sun_color[1];
         frame[214] = appearance.sun_color[2];
         frame[215] = appearance.overcast ? 1.0f : 0.0f;
+        // `appearance2`, appended after `sun_color_overcast` for the same reason `appearance` itself is
+        // appended after `lights` -- see shaders.h's Frame struct comment.
+        frame[216] = appearance.orange_peel_strength;
         wgpuQueueWriteBuffer(queue, buf, 0, frame, sizeof(frame));
     }
 
@@ -2513,8 +2552,8 @@ struct Renderer::Impl {
     void refresh_ocean_sky() {
         if (env_touched_by_host || !ocean_sys->enabled())
             return;
-        environment->set_image(fx::ocean_sky_environment(appearance.sun_elevation, appearance.sun_azimuth,
-                                                           appearance.overcast));
+        environment->set_image(
+            fx::ocean_sky_environment(appearance.sun_elevation, appearance.sun_azimuth, appearance.overcast));
         const auto horizon = fx::ocean_horizon_color(appearance.overcast);
         clear[0] = horizon[0];
         clear[1] = horizon[1];
@@ -2885,7 +2924,8 @@ struct Renderer::Impl {
         const bool rebind = grow_buffer(visible_buf_reflect, visible_cap_reflect, visible_reflect.size() * 4,
                                         WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst, "adacpp.visible_reflect");
         if (rebind || !frame_bind_reflect)
-            frame_bind_reflect = make_frame_bind(reflect_frame_buf.get(), visible_buf_reflect.get(), "adacpp.frame_reflect");
+            frame_bind_reflect =
+                make_frame_bind(reflect_frame_buf.get(), visible_buf_reflect.get(), "adacpp.frame_reflect");
         RenderStats dummy_st{};
         uint32_t vis_cursor = 0;
         for (uint32_t i = 0; i < tri_inst_count; ++i) {
@@ -2922,7 +2962,7 @@ struct Renderer::Impl {
         ensure_shadow_sampling_objects();
 
         constexpr size_t kShadowFloats = 3 * 16 + 4 + 4; // 3 cascade_vp mat4s + splits + params
-        float su[kShadowFloats] = {}; // zeroed: params.y (index 3*16+4+1 = 53) stays 0 -- "off"
+        float su[kShadowFloats] = {};                    // zeroed: params.y (index 3*16+4+1 = 53) stays 0 -- "off"
         if (!on) {
             wgpuQueueWriteBuffer(queue, shadow_sample_buf.get(), 0, su, sizeof(su));
             return;
@@ -2981,7 +3021,8 @@ struct Renderer::Impl {
         if (std::fabs(light_fwd[0] * up_ref[0] + light_fwd[1] * up_ref[1] + light_fwd[2] * up_ref[2]) > 0.99f)
             up_ref[0] = 0, up_ref[1] = 1, up_ref[2] = 0;
         auto cross3 = [](const float a[3], const float b[3]) {
-            return std::array<float, 3>{a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]};
+            return std::array<float, 3>{a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2],
+                                        a[0] * b[1] - a[1] * b[0]};
         };
         auto norm3 = [](std::array<float, 3> v) {
             const float len = std::max(std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]), 1e-8f);
@@ -2999,7 +3040,8 @@ struct Renderer::Impl {
             prev_d = far_d;
             // ndc_z(d): linear for an orthographic main camera, the perspective-divide form otherwise (see
             // the near/far derivation above for both).
-            const float ndc_near = ortho ? -proj[10] * near_d + proj[14] : -proj[10] + proj[14] / std::max(near_d, 0.01f);
+            const float ndc_near =
+                ortho ? -proj[10] * near_d + proj[14] : -proj[10] + proj[14] / std::max(near_d, 0.01f);
             const float ndc_far = ortho ? -proj[10] * far_d + proj[14] : -proj[10] + proj[14] / std::max(far_d, 0.01f);
             std::array<std::array<float, 3>, 8> corners;
             uint32_t k = 0;
@@ -3029,7 +3071,8 @@ struct Renderer::Impl {
                 right[1] * lx + up[1] * ly + light_fwd[1] * lz,
                 right[2] * lx + up[2] * ly + light_fwd[2] * lz,
             };
-            const float eye[3] = {center_s[0] - light_fwd[0] * radius * 2.0f, center_s[1] - light_fwd[1] * radius * 2.0f,
+            const float eye[3] = {center_s[0] - light_fwd[0] * radius * 2.0f,
+                                  center_s[1] - light_fwd[1] * radius * 2.0f,
                                   center_s[2] - light_fwd[2] * radius * 2.0f};
 
             // A look-at view (right/up/light_fwd are already an orthonormal basis) and a symmetric
@@ -3089,10 +3132,11 @@ struct Renderer::Impl {
             const bool rebind = grow_buffer(visible_shadow_bufs[c], visible_cap_shadow[c], visible_shadow.size() * 4,
                                             WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst, "adacpp.visible_shadow");
             if (vis_cursor > 0)
-                wgpuQueueWriteBuffer(queue, visible_shadow_bufs[c].get(), 0, visible_shadow.data(), size_t(vis_cursor) * 8);
+                wgpuQueueWriteBuffer(queue, visible_shadow_bufs[c].get(), 0, visible_shadow.data(),
+                                     size_t(vis_cursor) * 8);
             if (rebind || !shadow_cast_frame_binds[c])
-                shadow_cast_frame_binds[c] = make_frame_bind(shadow_cast_frame_bufs[c].get(), visible_shadow_bufs[c].get(),
-                                                              "adacpp.shadow_cast_frame");
+                shadow_cast_frame_binds[c] = make_frame_bind(shadow_cast_frame_bufs[c].get(),
+                                                             visible_shadow_bufs[c].get(), "adacpp.shadow_cast_frame");
 
             WGPURenderPassDepthStencilAttachment da = WGPU_RENDER_PASS_DEPTH_STENCIL_ATTACHMENT_INIT;
             da.view = shadow_view[c].get();
@@ -3133,8 +3177,8 @@ struct Renderer::Impl {
 
     void ensure_shadow_sampling_objects() {
         if (!shadow_sample_buf)
-            shadow_sample_buf = make_buffer(sizeof(float) * (3 * 16 + 4 + 4), WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst,
-                                            "adacpp.shadow_sample");
+            shadow_sample_buf = make_buffer(sizeof(float) * (3 * 16 + 4 + 4),
+                                            WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst, "adacpp.shadow_sample");
         for (uint32_t c = 0; c < kShadowCascades; ++c)
             if (!shadow_cast_frame_bufs[c])
                 shadow_cast_frame_bufs[c] = make_buffer(kFrameBytes, WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst,
@@ -3150,8 +3194,9 @@ struct Renderer::Impl {
             shadow_sampler.reset(wgpuDeviceCreateSampler(device, &sd));
         }
         if (shadow_bind_dirty || !shadow_bind) {
-            WGPUBindGroupEntry e[5] = {WGPU_BIND_GROUP_ENTRY_INIT, WGPU_BIND_GROUP_ENTRY_INIT, WGPU_BIND_GROUP_ENTRY_INIT,
-                                       WGPU_BIND_GROUP_ENTRY_INIT, WGPU_BIND_GROUP_ENTRY_INIT};
+            WGPUBindGroupEntry e[5] = {WGPU_BIND_GROUP_ENTRY_INIT, WGPU_BIND_GROUP_ENTRY_INIT,
+                                       WGPU_BIND_GROUP_ENTRY_INIT, WGPU_BIND_GROUP_ENTRY_INIT,
+                                       WGPU_BIND_GROUP_ENTRY_INIT};
             e[0].binding = 0;
             e[0].buffer = shadow_sample_buf.get();
             e[0].size = wgpuBufferGetSize(shadow_sample_buf.get());
@@ -3653,6 +3698,8 @@ struct Renderer::Impl {
             upload_segstate();
         if (ramps_dirty)
             upload_ramps();
+        if (materials_dirty)
+            upload_materials();
         if (env.enabled)
             environment->ensure_built();
         fx_variant = effects_in_use();
@@ -3745,8 +3792,8 @@ struct Renderer::Impl {
 
         WGPURenderPassEncoder pass = begin_pass(enc, target, true, true, "adacpp.main");
         if (ocean_sys->enabled())
-            ocean_sys->draw_sky(pass, frame_bind.get(), environment->bind(), scene_format(), depth_format,
-                                kSampleCount, view, proj, ortho);
+            ocean_sys->draw_sky(pass, frame_bind.get(), environment->bind(), scene_format(), depth_format, kSampleCount,
+                                view, proj, ortho);
         wgpuRenderPassEncoderSetBindGroup(pass, 0, frame_bind.get(), 0, nullptr);
         Drawer d{*this, pass, st};
         d.lists(false, true, list_in_view);
@@ -4363,6 +4410,28 @@ void Renderer::set_segment_finish(uint32_t instance, const uint32_t *segments, s
     for (size_t i = 0; i < count; ++i)
         if (segments[i] < n)
             inst.seg_rough[segments[i]] = s;
+    inst.seg_dirty = true;
+    impl_->segstate_dirty = true;
+}
+
+void Renderer::set_steel_materials(const SteelMaterial *materials, size_t count) {
+    impl_->materials.clear();
+    impl_->materials.reserve(std::min(count, size_t(kMaxSteelMaterials)));
+    for (size_t i = 0; i < count && i < kMaxSteelMaterials; ++i)
+        impl_->materials.push_back(sanitize_steel_material(materials[i]));
+    impl_->materials_dirty = true;
+}
+
+void Renderer::set_segment_material(uint32_t instance, const uint32_t *segments, size_t count, int32_t material_index) {
+    auto &inst = impl_->instance(instance);
+    const size_t n = inst.segstate.size() / 2;
+    if (inst.seg_material.size() != n)
+        inst.seg_material.assign(n, 0);
+    const bool valid = material_index >= 0 && uint32_t(material_index) < kMaxSteelMaterials;
+    const uint8_t s = valid ? uint8_t(material_index) + 1 : 0;
+    for (size_t i = 0; i < count; ++i)
+        if (segments[i] < n)
+            inst.seg_material[segments[i]] = s;
     inst.seg_dirty = true;
     impl_->segstate_dirty = true;
 }

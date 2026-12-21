@@ -49,6 +49,55 @@ AppearanceDesc sanitize_appearance(const AppearanceDesc &desc) {
         out.sun_azimuth = 0.9f;
     for (float &c : out.sun_color)
         c = std::isfinite(c) ? std::clamp(c, 0.0f, 4.0f) : 1.0f; // > 1 lets Evening's warm tone stay bright
+    out.orange_peel_strength =
+        std::isfinite(out.orange_peel_strength) ? std::clamp(out.orange_peel_strength, 0.0f, 1.0f) : 0.4f;
+    return out;
+}
+
+SteelMaterial sanitize_steel_material(const SteelMaterial &m) {
+    SteelMaterial out = m;
+    for (float &c : out.color)
+        c = std::isfinite(c) ? std::max(c, 0.0f) : 0.6f;
+    out.roughness = std::isfinite(out.roughness) ? std::clamp(out.roughness, 0.0f, 1.0f) : 0.5f;
+    out.orange_peel = std::isfinite(out.orange_peel) ? std::max(out.orange_peel, 0.0f) : 1.0f;
+    out.weathering_bias = std::isfinite(out.weathering_bias) ? std::max(out.weathering_bias, 0.0f) : 1.0f;
+    out.rust_bias = std::isfinite(out.rust_bias) ? std::max(out.rust_bias, 0.0f) : 1.0f;
+    return out;
+}
+
+std::vector<SteelMaterial> default_steel_materials() {
+    std::vector<SteelMaterial> out(static_cast<size_t>(SteelPreset::Count));
+    auto &painted = out[static_cast<size_t>(SteelPreset::Painted)];
+    painted.color = {0.25f, 0.28f, 0.09f}; // a generic mid-value paint, linear RGB
+    painted.roughness = 0.45f;
+    painted.orange_peel = 1.0f;
+    painted.weathering_bias = 1.0f;
+    painted.rust_bias = 1.0f;
+
+    auto &glossy = out[static_cast<size_t>(SteelPreset::Glossy)];
+    glossy.color = {0.6f, 0.03f, 0.03f};
+    glossy.roughness = 0.2f;
+    glossy.orange_peel = 0.15f;
+    glossy.weathering_bias = 0.4f;
+    glossy.rust_bias = 0.4f;
+
+    auto &weathered = out[static_cast<size_t>(SteelPreset::Weathered)];
+    weathered.color = {0.22f, 0.24f, 0.26f};
+    weathered.roughness = 0.65f;
+    weathered.orange_peel = 1.6f;
+    weathered.weathering_bias = 1.6f;
+    weathered.rust_bias = 1.4f;
+
+    auto &unpainted = out[static_cast<size_t>(SteelPreset::Unpainted)];
+    unpainted.color = {0.03f, 0.032f, 0.03f}; // dark mill-scale steel, linear
+    unpainted.roughness = 0.6f;
+    unpainted.orange_peel = 0.3f;
+    unpainted.weathering_bias = 1.0f;
+    unpainted.rust_bias = 1.0f;
+    unpainted.unpainted = true;
+
+    for (SteelMaterial &m : out)
+        m = sanitize_steel_material(m);
     return out;
 }
 

@@ -401,8 +401,34 @@ AppearanceDesc appearance_from_json(const std::string &text) {
         d.sun_azimuth = num(o, "sunAzimuth", d.sun_azimuth);
         d.sun_color = vec3(o, "sunColor", d.sun_color);
         d.overcast = flag(o, "overcast", d.overcast);
+        d.orange_peel_strength = num(o, "orangePeelStrength", d.orange_peel_strength);
         return sanitize_appearance(d);
     });
+}
+
+std::vector<SteelMaterial> steel_materials_from_json(const std::string &text) {
+    try {
+        const json arr = json::parse(text);
+        if (!arr.is_array())
+            throw std::invalid_argument("adacpp.render effects: steel materials must be a JSON array");
+        std::vector<SteelMaterial> out;
+        out.reserve(arr.size());
+        for (const json &o : arr) {
+            if (!o.is_object())
+                throw std::invalid_argument("adacpp.render effects: each steel material must be an object");
+            SteelMaterial m;
+            m.color = vec3(o, "color", m.color);
+            m.roughness = num(o, "roughness", m.roughness);
+            m.orange_peel = num(o, "orangePeel", m.orange_peel);
+            m.weathering_bias = num(o, "weatheringBias", m.weathering_bias);
+            m.rust_bias = num(o, "rustBias", m.rust_bias);
+            m.unpainted = flag(o, "unpainted", m.unpainted);
+            out.push_back(sanitize_steel_material(m));
+        }
+        return out;
+    } catch (const json::exception &e) {
+        throw std::invalid_argument(std::string("adacpp.render effects: ") + e.what());
+    }
 }
 
 void remove_effects(Renderer &renderer, const EffectHandles &h) {

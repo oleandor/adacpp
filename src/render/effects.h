@@ -104,11 +104,77 @@ struct AppearanceDesc {
     float sun_azimuth = 0.9f;      // ~51.6 deg
     std::array<float, 3> sun_color{1.0f, 1.0f, 1.0f};
     bool overcast = false;
+    // 0..1: a fine (few-cm period), high-frequency perturbation of the shading normal -- painted steel's
+    // own "orange peel" texture and small surface irregularities, not a real bump map (no texture, no UVs:
+    // a deterministic world-space noise field, see shaders.h's orange_peel_normal). 0 = a perfectly smooth
+    // paint film. A SteelMaterial's own `orange_peel` (set_steel_materials) multiplies this per material
+    // (a material with none of its own, e.g. a glossy custom colour, can turn it off without touching this
+    // global knob); with no material assigned to a segment, the multiplier is 1 (the plain global amount).
+    // Like the weathering detail terms, it fades out with distance/screen size (shaders.h's detail_fade) so
+    // a far view stays as clean as a plain colour and the cost is only ever paid up close.
+    float orange_peel_strength = 0.4f;
 };
 
-// Clamps every field to a valid, stable range (jitter/weathering strength to 0..1); pure data validation,
-// no GPU. Renderer::set_appearance applies it.
+// Clamps every field to a valid, stable range (jitter/weathering/orange-peel strength to 0..1); pure data
+// validation, no GPU. Renderer::set_appearance applies it.
 AppearanceDesc sanitize_appearance(const AppearanceDesc &desc);
+
+// A reusable steel paint/finish material (Phase 4 "SteelMaterial table"): a small, shared set of these
+// (Renderer::set_steel_materials, at most kMaxSteelMaterials of them) that any number of instances/segments
+// can point at by index (Renderer::set_segment_material) -- no per-instance texture, no duplicated colour
+// data, and batching/instancing are unaffected (the index is one more byte of existing per-segment state,
+// the same storage set_segment_finish already writes into). The existing paint-colour and finish (semi-
+// gloss/matte) UI maps onto this one level down: a host's own named presets (offshore yellow, off-white,
+// light grey, grey, temporary-steel pink, unpainted steel, custom) are just particular SteelMaterial values
+// it sends once and then refers to by index, rather than writing a colour into every painted vertex. The
+// native renderer carries no opinion of its own on what a preset's colour should be -- see
+// default_steel_materials() below for the generic placeholders the native tests and demo use; a host's own
+// catalogue (e.g. RAL approximations) is sent through set_steel_materials instead.
+struct SteelMaterial {
+    // Linear RGB (NOT sRGB-encoded hex -- a caller decodes its own paint colour first, as fx::srgb_to_linear
+    // or three.js' own ColorManagement already does for the host this was built for; see shaders.h's own
+    // note on why packing it un-decoded into a vertex colour was the real, now-fixed colour-space bug this
+    // table replaces for anything that uses it).
+    std::array<float, 3> color{0.6f, 0.6f, 0.6f};
+    float roughness = 0.5f;
+    // 0..1: multiplies AppearanceDesc::orange_peel_strength for a segment using this material (0 turns the
+    // fine normal perturbation off for this material specifically, e.g. a smooth temporary-steel coating;
+    // >1 is allowed and brightens a material's own ripple beyond the global default, e.g. a heavily
+    // weathered unpainted steel's coarser mill-scale texture).
+    float orange_peel = 1.0f;
+    // Multiplies AppearanceDesc::weathering_strength / the rust-coloured blend specifically, for this
+    // material alone -- a freshly-applied temporary coating can weather less (or more) than the structure's
+    // global weathering setting without a second global knob.
+    float weathering_bias = 1.0f;
+    float rust_bias = 1.0f;
+    // Bare/mill-scale steel: no paint film to protect it, so shaders.h's realistic_surface always gives it
+    // the strong "no coating" rust treatment it gives unpainted steel, regardless of this material's own
+    // colour -- replacing the colour-value/saturation GUESS realistic_surface otherwise has to make from a
+    // segment's own vertex colour (fragile, and only ever right by chance: see the history in shaders.h).
+    bool unpainted = false;
+};
+
+// Clamps every field to a valid, stable range (roughness/orange_peel 0..1; colour channels finite and
+// non-negative; weathering_bias/rust_bias finite and non-negative). Pure data validation, no GPU.
+// Renderer::set_steel_materials applies it to every material it is given.
+SteelMaterial sanitize_steel_material(const SteelMaterial &m);
+
+// At most this many materials are live at once (Renderer::set_steel_materials; more are dropped, not an
+// error -- comfortably more than offshore yellow/off-white/light grey/grey/temporary pink/unpainted/custom
+// plus headroom for a host with its own larger catalogue).
+inline constexpr uint32_t kMaxSteelMaterials = 64;
+
+// Generic placeholders for the native tests and the effects demo: a host with its own named catalogue
+// (offshore yellow, off-white, ...) sends its own list through Renderer::set_steel_materials instead --
+// this renderer has no opinion on what a preset's own colour should be. Index order matches SteelPreset.
+enum class SteelPreset : uint32_t {
+    Painted = 0, // a generic painted finish: low orange peel, average weathering
+    Glossy,      // a smooth, low-roughness painted finish: orange peel and weathering near zero
+    Weathered,   // a heavily weathered painted finish: strong orange peel, weathering and rust bias
+    Unpainted,   // bare/mill-scale steel: the `unpainted` flag set, always rust-prone
+    Count
+};
+std::vector<SteelMaterial> default_steel_materials();
 
 // Quality tier for the ocean's FFT simulation: how many cascades (octaves of the Tessendorf spectrum,
 // each a finer patch of the sea) are simulated and at what resolution. Low is the default: cheap enough
@@ -288,7 +354,7 @@ std::array<float, 3> ocean_sun_direction(float sun_elevation = 0.6458f, float su
 // below -- elevation/azimuth still shape it a little (a touch brighter toward the sun's own side, as a
 // real overcast sky still is), just with no disk and far less contrast.
 EnvImage ocean_sky_environment(float sun_elevation = 0.6458f, float sun_azimuth = 0.9f, bool overcast = false,
-                                float haze = 0.3f, uint32_t width = 1024, uint32_t height = 512);
+                               float haze = 0.3f, uint32_t width = 1024, uint32_t height = 512);
 // A flat stand-in for ocean_sky_environment(), for Renderer::set_background (which takes one colour, not an
 // image): the same horizon band, but never the sun disk itself (sky_environment's own horizon colour alone
 // would risk landing exactly on the sun at some azimuths; this does not sample the image at all).
@@ -302,7 +368,7 @@ std::array<float, 3> ocean_horizon_color(bool overcast = false, float haze = 0.3
 // toward-the-sun grey cloud look (Visualize's own Overcast lighting preset); `haze` 0..1 thickens the
 // horizon band and desaturates the sun (clear-sky only).
 EnvImage sky_environment(float sun_elevation, float sun_azimuth, bool overcast = false, float haze = 0.3f,
-                          uint32_t width = 512, uint32_t height = 256);
+                         uint32_t width = 512, uint32_t height = 256);
 
 // The ocean's spectrum, ported to the CPU from ocean_shaders.h's SIM_INIT so it can be unit-tested without a
 // GPU (see the note above fx::flicker_value): JONSWAP fetch-limited wind sea plus a narrow swell, with

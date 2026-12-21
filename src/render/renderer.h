@@ -92,6 +92,10 @@ enum SegmentFlags : uint32_t {
     // painted finish is a continuous roughness over the structure's OWN colour and metalness, not a flat
     // stand-in material.
     kSegmentFinish = 1u << 3,
+    // set_segment_material() gave this segment a SteelMaterial table index (bits 16..23 of the same word):
+    // its colour, roughness, orange peel and weathering/rust bias come from that material, over any colour
+    // override and kSegmentFinish above (a material index always wins when present).
+    kSegmentMaterial = 1u << 4,
 };
 
 // Sprite flags. Keep in step with the WGSL constants in shaders.h and with the TypeScript bridge.
@@ -380,6 +384,17 @@ public:
     // batched geometry, kept apart from set_segment_states() the same way set_segment_emissive is.
     // `roughness < 0` clears the override: the segment reads the instance's own roughness again.
     void set_segment_finish(uint32_t instance, const uint32_t *segments, size_t count, float roughness);
+    // The SteelMaterial table (effects.h): at most kMaxSteelMaterials entries, shared by every instance and
+    // segment that points at one by index (set_segment_material) -- replaces this call's own previous
+    // contents, not merged with it. `count` past kMaxSteelMaterials is clamped (the extra materials are
+    // dropped, not an error).
+    void set_steel_materials(const SteelMaterial *materials, size_t count);
+    // Segments `segments[0 .. count)` of an instance take their colour, roughness, orange-peel strength and
+    // weathering/rust bias from `materials[material_index]` (set_steel_materials) instead of their own
+    // vertex/segment colour and InstanceDesc::roughness / set_segment_finish -- a material index always wins
+    // over either when both are set. `material_index < 0` (or >= the table's own size) clears the override:
+    // the segment is shaded exactly as it would be without this call.
+    void set_segment_material(uint32_t instance, const uint32_t *segments, size_t count, int32_t material_index);
     // Particle emitters (EmitterDesc); each draws at most kMaxParticlesPerEmitter at once.
     static constexpr uint32_t kMaxParticlesPerEmitter = 4096;
     uint32_t add_emitter();

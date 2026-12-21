@@ -53,6 +53,20 @@ struct Frame {
     // colour; {1,1,1} un-tinted for Sunny/Overcast), w = 1.0 when the sky is overcast (shadow_factor halves
     // the shadow term's own darkening then, for a weak, soft-edged shadow instead of none at all).
     sun_color_overcast: vec4<f32>,
+    // Appended after `sun_color_overcast` for the same reason `appearance` is appended after `lights` (see
+    // above): x = AppearanceDesc::orange_peel_strength (the global amount; a SteelMaterial's own
+    // `orange_peel` multiplies it, see materials[] below), y/z/w unused.
+    appearance2: vec4<f32>,
+};
+
+// The SteelMaterial table (effects.h, Renderer::set_steel_materials -- group 0 binding 5, read in
+// shade_vertex_at only): colour_unpainted.rgb = linear paint colour, .w = 1.0 for bare/mill-scale steel
+// (realistic_surface's own "no coating" rust treatment, replacing its colour-based guess for any segment
+// that names a material); rough_peel_weather_rust.x = roughness, .y = orange-peel multiplier (see
+// `appearance2.x` above), .z = weathering_strength multiplier, .w = the rust-coloured blend's own multiplier.
+struct SteelMaterial {
+    color_unpainted: vec4<f32>,
+    rough_peel_weather_rust: vec4<f32>,
 };
 
 struct Light {
@@ -99,6 +113,10 @@ const FLAG_DASHED: u32 = 8192u; // internal: dashed lines
 const SEGMENT_MATTE: u32 = 2u; // segment state flag: the colour override is a matte surface
 const SEGMENT_OPEN: u32 = 4u;  // segment state flag, set by the renderer: not a closed surface, so never capped
 const SEGMENT_FINISH: u32 = 8u; // segment state flag: Renderer::set_segment_finish gave it its own roughness
+// Segment state flag: Renderer::set_segment_material gave it a SteelMaterial table slot (bits 16..23 of the
+// same word) -- its colour, roughness, orange peel and weathering/rust bias come from `materials[slot]`,
+// over any colour override and SEGMENT_FINISH above (see shade_vertex_at).
+const SEGMENT_MATERIAL: u32 = 16u;
 const FLAG_UNDERLAY: u32 = 32768u; // lines under the model (a ground grid): drawn first and pushed back
 const FLAG_CAPPED: u32 = 65536u; // its cut is capped; the renderer picks the instances, the shaders do not read it
 const FLAG_ON_TOP: u32 = 131072u; // drawn last with no depth test; the renderer picks the pipeline, as above
@@ -163,6 +181,7 @@ const CLUSTER_VERTS: u32 = {{CLUSTER_VERTS}}u; // Renderer::kClusterMaxTriangles
 @group(0) @binding(2) var<storage, read> segstate: array<u32>;
 @group(0) @binding(3) var<storage, read> visible: array<u32>;
 @group(0) @binding(4) var<storage, read> ramps: array<Ramp>; // slot 0 is no ramp
+@group(0) @binding(5) var<storage, read> materials: array<SteelMaterial>; // Renderer::set_steel_materials
 
 @group(1) @binding(0) var<storage, read> vtx: array<f32>;
 @group(1) @binding(1) var<storage, read> colors: array<u32>;
@@ -182,6 +201,11 @@ struct VOut {
     // The instance's own (stable, already-computed) world-space bounding-sphere centre: realistic mode's
     // per-instance jitter seed (frame.appearance.y), so a run of identical parts does not jitter identically.
     @location(8) @interpolate(flat) seed: vec3<f32>,
+    // A segment's own SteelMaterial (SEGMENT_MATERIAL), resolved once per vertex so fs_main never has to
+    // read the `materials` storage buffer itself: x = orange-peel multiplier, y = weathering_strength
+    // multiplier, z = rust-blend multiplier, w = unpainted override (-1 = none, use realistic_surface's own
+    // colour-based guess; 0/1 = forced not-unpainted / unpainted). Defaults (1, 1, 1, -1) with no material.
+    @location(9) @interpolate(flat) steel: vec4<f32>,
 };
 
 struct PickVOut {
@@ -231,6 +255,7 @@ fn shade_vertex_at(inst: Instance, vi: u32, seg: i32, wp: vec4<f32>, clip_pos: v
         }
     }
     var material = inst.material;
+    var steel = vec4<f32>(1.0, 1.0, 1.0, -1.0); // no SteelMaterial: realistic_surface's own heuristic applies
     if (seg >= 0) {
         let ov = unpack4x8unorm(segstate[(inst.seg_base + u32(seg)) * 2u]);
         if (ov.a > 0.0) {
@@ -241,12 +266,24 @@ fn shade_vertex_at(inst: Instance, vi: u32, seg: i32, wp: vec4<f32>, clip_pos: v
                 material = vec4<f32>(0.0, 1.0, 1.0, material.w);
             }
         }
+        let finish_flags = segstate[(inst.seg_base + u32(seg)) * 2u + 1u];
         // A segment's own paint finish (Renderer::set_segment_finish): its own roughness, bits 24..31,
         // over the structure's own metalness -- independent of any colour override above.
-        let finish_flags = segstate[(inst.seg_base + u32(seg)) * 2u + 1u];
         if ((finish_flags & SEGMENT_FINISH) != 0u) {
             let rough = f32((finish_flags >> 24u) & 0xffu) / 255.0;
             material = vec4<f32>(material.x, rough, material.z, material.w);
+        }
+        // A segment's own SteelMaterial (Renderer::set_segment_material), bits 16..23: its own colour and
+        // roughness win over the vertex/segment colour and SEGMENT_FINISH above -- a material index is a
+        // complete look, not one more layer on top of them.
+        if ((finish_flags & SEGMENT_MATERIAL) != 0u) {
+            let slot = (finish_flags >> 16u) & 0xffu;
+            let m = materials[slot];
+            c = vec4<f32>(m.color_unpainted.rgb, c.a);
+            flags = flags & ~FLAG_COLORS_SRGB; // already linear -- see effects.h SteelMaterial's own note
+            material = vec4<f32>(material.x, m.rough_peel_weather_rust.x, material.z, material.w);
+            steel = vec4<f32>(m.rough_peel_weather_rust.y, m.rough_peel_weather_rust.z,
+                              m.rough_peel_weather_rust.w, select(0.0, 1.0, m.color_unpainted.w > 0.5));
         }
     }
     var out: VOut;
@@ -275,6 +312,7 @@ fn shade_vertex_at(inst: Instance, vi: u32, seg: i32, wp: vec4<f32>, clip_pos: v
     out.material = material;
     out.dist = vtx[vi * 6u + 3u];
     out.seed = inst.bounds.xyz;
+    out.steel = steel;
     return out;
 }
 
@@ -731,6 +769,7 @@ fn vs_cap(@builtin(vertex_index) vid: u32, @builtin(instance_index) ii: u32) -> 
     out.color = vec4<f32>(cap_rgb, 1.0);
     out.flags = FLAG_CLIPPED | FLAG_CAP;
     out.material = vec4<f32>(0.1, 0.75, 1.0, 0.0);
+    out.steel = vec4<f32>(1.0, 1.0, 1.0, -1.0);
     return out;
 }
 
@@ -738,6 +777,7 @@ fn vs_cap(@builtin(vertex_index) vid: u32, @builtin(instance_index) ii: u32) -> 
 fn vs_reset(@builtin(vertex_index) vid: u32) -> VOut {
     var out: VOut;
     out.pos = vec4<f32>(f32(vid & 1u) * 4.0 - 1.0, f32(vid >> 1u) * 4.0 - 1.0, 0.0, 1.0);
+    out.steel = vec4<f32>(1.0, 1.0, 1.0, -1.0);
     return out;
 }
 
@@ -1009,6 +1049,62 @@ fn panel_seam(world: vec3<f32>, n: vec3<f32>, spacing: f32, width: f32) -> vec2<
     return vec2<f32>(1.0 - smoothstep(0.0, width, dist), dist);
 }
 
+// How much of the fine, close-up-only detail (panel seams, paint unevenness, chips, orange peel) should
+// show at `world`'s own distance from the camera: 1 under ~40 m, 0 past 200 m. Shared by realistic_surface
+// and orange_peel_normal below so both fade out at exactly the same distance.
+fn detail_fade_at(world: vec3<f32>) -> f32 {
+    let cam_dist = length(frame.cam_pos.xyz - world);
+    return 1.0 - smoothstep(40.0, 200.0, cam_dist);
+}
+
+// A cheap, smooth value-noise lattice (trilinear-interpolated hash corners): orange_peel_normal's own
+// height field, continuous enough that its finite-difference slope below does not look like static.
+fn value_noise3(p: vec3<f32>) -> f32 {
+    let i = floor(p);
+    let f = fract(p);
+    let u = f * f * (3.0 - 2.0 * f);
+    let c000 = hash3(i);
+    let c100 = hash3(i + vec3<f32>(1.0, 0.0, 0.0));
+    let c010 = hash3(i + vec3<f32>(0.0, 1.0, 0.0));
+    let c110 = hash3(i + vec3<f32>(1.0, 1.0, 0.0));
+    let c001 = hash3(i + vec3<f32>(0.0, 0.0, 1.0));
+    let c101 = hash3(i + vec3<f32>(1.0, 0.0, 1.0));
+    let c011 = hash3(i + vec3<f32>(0.0, 1.0, 1.0));
+    let c111 = hash3(i + vec3<f32>(1.0, 1.0, 1.0));
+    let x00 = mix(c000, c100, u.x);
+    let x10 = mix(c010, c110, u.x);
+    let x01 = mix(c001, c101, u.x);
+    let x11 = mix(c011, c111, u.x);
+    let y0 = mix(x00, x10, u.y);
+    let y1 = mix(x01, x11, u.y);
+    return mix(y0, y1, u.z);
+}
+
+// Painted steel's own "orange peel" texture and small surface irregularities (effects.h
+// AppearanceDesc::orange_peel_strength x a material's own multiplier, VOut.steel.x): a fine (~6 cm period),
+// deterministic world-space bump, perturbing the shading normal by its own central-difference slope in two
+// tangent directions -- no texture, no UVs, so it costs nothing per material and scales to any number of
+// instances. `strength` is the caller's own already-LOD-faded amount (see detail_fade_at): 0 returns `n`
+// unchanged, skipping the noise lookups entirely.
+fn orange_peel_normal(world: vec3<f32>, n: vec3<f32>, strength: f32) -> vec3<f32> {
+    if (strength <= 0.0005) {
+        return n;
+    }
+    let up = select(vec3<f32>(0.0, 0.0, 1.0), vec3<f32>(1.0, 0.0, 0.0), abs(n.z) > 0.99);
+    let t = normalize(cross(up, n));
+    let b = cross(n, t);
+    let freq = 16.0; // ~1/16 m period: a fine paint-film ripple, not a visible dent
+    let e = 0.25;    // finite-difference step, in lattice units (freq already applied to `p`)
+    let p = world * freq;
+    let h0 = value_noise3(p);
+    let ht = value_noise3(p + t * e);
+    let hb = value_noise3(p + b * e);
+    let slope_t = (ht - h0) / e;
+    let slope_b = (hb - h0) / e;
+    let amount = strength * 0.5; // keeps the perturbation subtle even at full strength
+    return normalize(n - (t * slope_t + b * slope_b) * amount);
+}
+
 // Realistic mode's "not perfect" terms (effects.h AppearanceDesc), applied to a surface's base colour and
 // roughness before lighting: `seed` (the instance's own stable bounding-sphere centre) gives every
 // instance its own small, fixed colour-value/roughness jitter, so a run of identical parts does not read
@@ -1024,9 +1120,13 @@ fn panel_seam(world: vec3<f32>, n: vec3<f32>, spacing: f32, width: f32) -> vec2<
 // The last two (seams/chips/unevenness -- not the waterline/underside term, which a real photo still shows
 // from a distance) fade out with distance from the camera, so a far view stays as clean as the brief's own
 // distance reference photos and only a close-up reads as weathered.
-// Returns (weathered rgb, weathered roughness). A no-op (returns the inputs unchanged) with
+// `steel`: the resolved per-fragment SteelMaterial bias (VOut.steel -- see shade_vertex_at): y multiplies
+// `weathering_strength` for this material, z multiplies the rust-coloured blend specifically, w forces
+// (0/1) or leaves (-1, the default) the bare-steel classification below instead of guessing it from
+// `rgb_in`. Returns (weathered rgb, weathered roughness). A no-op (returns the inputs unchanged) with
 // `frame.appearance.w` (the realistic-mode flag) off.
-fn realistic_surface(seed: vec3<f32>, world: vec3<f32>, n: vec3<f32>, rgb_in: vec3<f32>, rough_in: f32) -> vec4<f32> {
+fn realistic_surface(seed: vec3<f32>, world: vec3<f32>, n: vec3<f32>, rgb_in: vec3<f32>, rough_in: f32,
+                     steel: vec4<f32>) -> vec4<f32> {
     if (frame.appearance.w < 0.5) {
         return vec4<f32>(rgb_in, rough_in);
     }
@@ -1038,7 +1138,8 @@ fn realistic_surface(seed: vec3<f32>, world: vec3<f32>, n: vec3<f32>, rgb_in: ve
     var rgb = rgb_in * value_jitter;
     var rough = clamp(rough_in + rough_jitter, 0.0, 1.0);
 
-    let weathering_strength = frame.appearance.x;
+    let weathering_strength = clamp(frame.appearance.x * steel.y, 0.0, 1.0);
+    let rust_bias = steel.z;
     if (weathering_strength > 0.0) {
         let depth_below = frame.appearance.z - world.z; // positive below the waterline
         let below_water = clamp(depth_below / 3.0, 0.0, 1.0); // ramps in over ~3 m under it
@@ -1053,45 +1154,47 @@ fn realistic_surface(seed: vec3<f32>, world: vec3<f32>, n: vec3<f32>, rgb_in: ve
         // picks up an orange-brown tint, strongest exactly where it would actually collect (underside/near-
         // water) -- unchanged from before (`position_rust_amount`, its own 0.35 blend).
         let rust_color = vec3<f32>(0.35, 0.19, 0.09);
-        let position_rust_amount = clamp(near_water * 0.7 + underside * 0.5, 0.0, 1.0) * weathering_strength;
+        let position_rust_amount = clamp(near_water * 0.7 + underside * 0.5, 0.0, 1.0) * weathering_strength * rust_bias;
         rgb = mix(rgb * (1.0 - weather * 0.5), rust_color, position_rust_amount * 0.35);
         rough = clamp(rough + weather * 0.3, 0.0, 1.0);
 
         // Unpainted/bare steel -- the brief's own hull-interior photo -- has no paint film to protect it at
         // all, so it picks up a strong rust cast everywhere, not only at the positions a painted structure's
-        // run-off would reach: a SEPARATE, much stronger layer on top of the above, that only ever applies
-        // to a base colour both close to grey (`greyish`, from how little its channels spread) AND dark
-        // (`darkish`, the "Unpainted steel" preset's own mill-scale tone) -- narrow enough that an ordinary
-        // painted grey (lighter RAL greys included) is not mistaken for it, and zero for any other paint, so
-        // it cannot dilute `position_rust_amount`'s own above/below-water contrast on a painted structure. A
-        // coarse per-metre mottling (`rust_patch`) keeps it blotchy (0.7..1.0: always clearly rusty, never
-        // washed out to nothing by wherever this noise happens to land), not an even wash.
+        // run-off would reach: a SEPARATE, much stronger layer on top of the above. `steel.w` (a segment's
+        // own SteelMaterial, Renderer::set_segment_material) says so explicitly when a material is assigned
+        // -- the host's own "Unpainted steel" preset sets SteelMaterial::unpainted, so this never has to
+        // guess. With no material (steel.w < 0, the default -- a plain vertex-coloured mesh with no material
+        // assigned) it falls back to a colour-based guess: close to grey (`greyish`, from how little its
+        // channels spread) AND dark (`darkish`) -- both measured in the LINEAR colour this fragment actually
+        // receives (vertex colours are linear already: three.js' own ColorManagement decodes a paint hex to
+        // linear before it reaches the geometry's "color" attribute, and packColorsInto packs it unchanged --
+        // see sceneSync.ts; no renderer-side sRGB decode belongs here, and FLAG_COLORS_SRGB staying off for
+        // paint is correct, not the bug an earlier pass assumed. A fixture's own linear-light value: bare
+        // steel ~0.19, a painted mid grey ~0.37 -- the band below is comfortably between the two, not
+        // calibrated to either preset's raw, un-decoded hex fraction). A coarse per-metre mottling
+        // (`rust_patch`) keeps it blotchy (0.7..1.0: always clearly rusty, never washed out to nothing by
+        // wherever this noise happens to land), not an even wash.
         let maxc = max(rgb_in.r, max(rgb_in.g, rgb_in.b));
         let minc = min(rgb_in.r, min(rgb_in.g, rgb_in.b));
         let sat = (maxc - minc) / max(maxc, 0.001);
         let greyish = 1.0 - smoothstep(0.08, 0.22, sat);
-        // A painted structure's colour reaches here un-gamma-decoded (sceneSync.ts never sets a batched
-        // mesh's VertexColorsSrgb flag for paint, so FLAG_COLORS_SRGB is off and fs_main skips
-        // srgb_to_linear for it) -- so `value`'s own threshold is calibrated against that same raw 0..1
-        // space: "Unpainted steel" (#767a78) reads ~0.47 there, RAL 7040 grey (#9fa3a7) ~0.64, RAL 7035
-        // light grey (#d2d3d4) ~0.82 -- comfortably apart.
         let value = (rgb_in.r + rgb_in.g + rgb_in.b) / 3.0;
-        let darkish = 1.0 - smoothstep(0.5, 0.58, value);
-        let bare_steel_like = greyish * darkish;
+        let darkish = 1.0 - smoothstep(0.20, 0.28, value);
+        let guessed_bare_steel = greyish * darkish;
+        let bare_steel_like = select(guessed_bare_steel, clamp(steel.w, 0.0, 1.0), steel.w >= 0.0);
         let rust_patch = hash3(floor(world * 1.0) + seed + vec3<f32>(77.0, 0.0, 0.0));
         let mottle = 0.75 + 0.25 * rust_patch;
         // weathering_strength itself is boosted here (never past 1): bare steel has no coating holding it
         // back, so even "Normal" reads substantially rusted, not just a shade warmer than its mill-scale
         // base -- the brief's own hull-interior photo is not a SUBTLE look.
-        let bare_rust_amount = bare_steel_like * clamp(weathering_strength * 1.4, 0.0, 1.0);
+        let bare_rust_amount = bare_steel_like * clamp(weathering_strength * 1.4, 0.0, 1.0) * rust_bias;
         rgb = mix(rgb, rust_color, clamp(bare_rust_amount, 0.0, 1.0) * 0.95 * mottle);
         rough = clamp(rough + bare_rust_amount * 0.3, 0.0, 1.0);
 
         // Fine surface detail: present at any distance in principle, but only worth its own cost (and only
         // reads as anything but noise) close up -- a far view fading it to 0 keeps the distance photos'
         // own clean look. 1 under ~40 m, 0 past 200 m.
-        let cam_dist = length(frame.cam_pos.xyz - world);
-        let detail_fade = 1.0 - smoothstep(40.0, 200.0, cam_dist);
+        let detail_fade = detail_fade_at(world);
         if (detail_fade > 0.0) {
             let seam = panel_seam(world, n, 2.6, 0.045);
             let seam_mask = seam.x * weathering_strength * detail_fade;
@@ -1174,9 +1277,16 @@ fn fs_main(in: VOut) -> @location(0) vec4<f32> {
         if (dot(n, v) < 0.0) {
             n = -n; // double-sided: light the face the camera sees
         }
+        // Painted steel's own orange peel (effects.h AppearanceDesc::orange_peel_strength x in.steel.x,
+        // this segment's own SteelMaterial multiplier): perturbs the shading normal alone, before `l`/`v`
+        // are used below, and fades out at distance exactly as the other fine detail terms do.
+        if (frame.appearance.w > 0.5) {
+            let peel_strength = frame.appearance2.x * in.steel.x * detail_fade_at(in.world);
+            n = orange_peel_normal(in.world, n, peel_strength);
+        }
         let l = -frame.light_dir.xyz;
         let metal = clamp(in.material.x, 0.0, 1.0);
-        let weathered = realistic_surface(in.seed, in.world, n, rgb, clamp(in.material.y, 0.0525, 1.0));
+        let weathered = realistic_surface(in.seed, in.world, n, rgb, clamp(in.material.y, 0.0525, 1.0), in.steel);
         rgb = weathered.rgb;
         let rough = weathered.w;
         let diffuse = rgb * (1.0 - metal);

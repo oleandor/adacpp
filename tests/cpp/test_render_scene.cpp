@@ -1939,7 +1939,8 @@ void test_segment_finish(NativeDevice &dev) {
     std::vector<float> sky(size_t(w) * h * 3, 0.0f);
     for (uint32_t y = 0; y < 2; ++y)
         for (uint32_t x = 0; x < w; ++x)
-            for (uint32_t c = 0; c < 3; ++c) sky[(size_t(y) * w + x) * 3 + c] = 5.0f;
+            for (uint32_t c = 0; c < 3; ++c)
+                sky[(size_t(y) * w + x) * 3 + c] = 5.0f;
     s.r.set_environment_map(sky.data(), w, h);
     s.draw();
     const auto blurred = s.at(0, 0);
@@ -1956,6 +1957,81 @@ void test_segment_finish(NativeDevice &dev) {
     s.r.reset_environment_map();
     env.enabled = false;
     s.r.set_environment(env);
+}
+
+// The SteelMaterial table (effects.h, Renderer::set_steel_materials / set_segment_material): a segment
+// given a material index is shaded from that material's own colour and roughness, over its own vertex/
+// instance colour and roughness -- clearing the index (-1) returns it to what it had before. Read directly
+// off the colour channel (simplest, most direct signal for "which material won"), not IBL, unlike
+// test_segment_finish's own roughness check just above.
+void test_steel_material(NativeDevice &dev) {
+    Stage s(dev, -2, 2, -2, 2);
+    const uint32_t rect = add_rect(s.r, -2, -2, 2, 2, 0, {0.9f, 0.1f, 0.1f, 1}, 0); // a plain, bright red instance
+    s.r.set_lighting(1.5f, 0.0f);                                                   // ambient only: flat, no specular
+    s.draw();
+    CHECK(s.at(0, 0)[0] > s.at(0, 0)[1] + 40); // red, as authored
+
+    std::vector<SteelMaterial> materials(1);
+    materials[0].color = {0.1f, 0.6f, 0.1f}; // green
+    materials[0].roughness = 0.8f;
+    s.r.set_steel_materials(materials.data(), materials.size());
+    const uint32_t seg0 = 0;
+    s.r.set_segment_material(rect, &seg0, 1, 0);
+    s.draw();
+    CHECK(s.at(0, 0)[1] > s.at(0, 0)[0] + 40); // green now: the material's own colour, not the instance's
+
+    s.r.set_segment_material(rect, &seg0, 1, -1); // clear it
+    s.draw();
+    CHECK(s.at(0, 0)[0] > s.at(0, 0)[1] + 40); // back to red
+}
+
+// SteelMaterial::unpainted (effects.h): an explicit flag, read instead of realistic_surface's own colour-
+// based guess at "is this bare steel" -- a BRIGHT, saturated material flagged unpainted still gets the
+// strong bare-steel rust cast (the colour alone would never trigger the heuristic), and a GREY, dark
+// material explicitly flagged NOT unpainted does not (the colour alone would have). Both plates sit far
+// from the camera and the waterline, isolating this from the close-range detail terms and the position-
+// based rust the waterline/underside already give every material regardless of this flag.
+void test_steel_material_unpainted_overrides_heuristic(NativeDevice &dev) {
+    Stage s(dev, -4, 4, -4, 4);
+    s.perspective(10, 30, kViewNear, kViewFar);
+    s.plane_z = -190.0f;
+    const uint32_t bright = add_rect(s.r, -3.9f, -3.9f, -0.1f, 3.9f, -190.0f, {0.9f, 0.6f, 0.05f, 1}, 0);
+    const uint32_t grey = add_rect(s.r, 0.1f, -3.9f, 3.9f, 3.9f, -190.0f, {0.3f, 0.3f, 0.28f, 1}, 0);
+    for (uint32_t id : {bright, grey}) {
+        InstanceDesc d = s.r.instance_desc(id);
+        d.metalness = 0.0f;
+        d.roughness = 0.5f;
+        s.r.set_instance(id, d);
+    }
+    std::vector<SteelMaterial> materials(2);
+    materials[0].color = {0.9f, 0.6f, 0.05f}; // same bright colour as the instance's own
+    materials[0].unpainted = true;            // but flagged as bare steel anyway
+    materials[1].color = {0.3f, 0.3f, 0.28f}; // the SAME near-grey, dark colour the heuristic would catch
+    materials[1].unpainted = false;           // explicitly told it is not
+    s.r.set_steel_materials(materials.data(), materials.size());
+    const uint32_t seg0 = 0;
+    s.r.set_segment_material(bright, &seg0, 1, 0);
+    s.r.set_segment_material(grey, &seg0, 1, 1);
+
+    s.r.set_lighting(0.6f, 1.0f);
+    AppearanceDesc ap;
+    ap.realistic = true;
+    ap.jitter_strength = 0.0f;
+    ap.orange_peel_strength = 0.0f;
+    ap.waterline_z = -1000.0f;
+    ap.weathering_strength = 1.0f;
+    s.r.set_appearance(ap);
+    s.draw();
+    const auto bright_on = s.at(-2.0f, 0.0f);
+    const auto grey_on = s.at(2.0f, 0.0f);
+
+    // The bright material: red-over-blue widens into a clear warm cast (the SAME signal
+    // test_weathering_unpainted_steel reads), even though its own colour is nothing like bare steel.
+    CHECK(bright_on[0] > bright_on[2] + 10);
+    // The grey material: far from the waterline/underside (position_rust_amount ~ 0 at this distance from
+    // `waterline_z`) and explicitly not unpainted, so it keeps its own near-neutral colour -- not the warm
+    // cast its colour alone would otherwise have earned it.
+    CHECK(std::abs(int(grey_on[0]) - int(grey_on[2])) <= 4);
 }
 
 // Image-based lighting: a metal lit by nothing but the environment, and how roughness spreads its reflection.
@@ -2097,6 +2173,7 @@ void test_weathering_detail(NativeDevice &dev) {
     ap.jitter_strength = 0.0f;
     ap.weathering_strength = 1.0f;  // Weathered
     ap.waterline_z = -1000.0f;      // far from the plate: isolate the seam/chip/unevenness terms alone
+    ap.orange_peel_strength = 0.0f; // a separate fine normal perturbation (see test_orange_peel); isolated here
     s.r.set_appearance(ap);
     s.draw();
     // x = 2.6*1 = 2.6 (exactly on a seam gridline), y = 1.3 (a cell's own midpoint, farthest from any
@@ -2121,14 +2198,88 @@ void test_weathering_detail(NativeDevice &dev) {
     CHECK(std::abs(far_on_seam[1] - far_midpoint[1]) <= 2);
 }
 
+// Painted steel's "orange peel" (effects.h AppearanceDesc::orange_peel_strength, shaders.h's
+// orange_peel_normal): a fine, world-position-dependent normal perturbation, read through a grazing
+// (low-elevation) sun so a flat, uniformly-coloured plate's own diffuse term becomes sensitive to it (a
+// surface lit nearly edge-on shows a bump that a straight-on light would barely shade at all -- the same
+// reason raking light reveals a wall's texture). Four points a few noise periods apart (the noise repeats
+// every ~1/16 m) are summed so no single sample can land on a lucky zero-crossing of the perturbation and
+// make the test flaky. Isolated from every other weathering term (weathering/jitter both 0, shadows off).
+void test_orange_peel(NativeDevice &dev) {
+    Stage s(dev, -4, 4, -4, 4);
+    const std::array<std::array<float, 2>, 4> samples{{{-1.2f, -0.9f}, {-0.3f, 1.1f}, {0.6f, -0.4f}, {1.5f, 0.7f}}};
+    auto sum_abs_diff = [](const std::array<std::array<int, 4>, 4> &a, const std::array<std::array<int, 4>, 4> &b) {
+        int total = 0;
+        for (size_t i = 0; i < a.size(); ++i)
+            for (int c = 0; c < 3; ++c)
+                total += std::abs(a[i][c] - b[i][c]);
+        return total;
+    };
+
+    const uint32_t near_plate = add_rect(s.r, -3.9f, -3.9f, 3.9f, 3.9f, 9.0f, {0.5f, 0.5f, 0.5f, 1}, 0);
+    InstanceDesc nd = s.r.instance_desc(near_plate);
+    nd.metalness = 0.0f;
+    nd.roughness = 0.5f;
+    s.r.set_instance(near_plate, nd);
+    s.r.set_lighting(0.05f, 3.0f); // almost no ambient floor: the grazing sun's own n.l term must carry it
+    AppearanceDesc ap;
+    ap.realistic = true;
+    ap.jitter_strength = 0.0f;
+    ap.weathering_strength = 0.0f;
+    ap.shadows = false;
+    ap.sun_elevation = 0.12f; // a grazing ~7 deg sun: sensitive to a small normal perturbation
+
+    ap.orange_peel_strength = 0.0f;
+    s.r.set_appearance(ap);
+    s.draw();
+    std::array<std::array<int, 4>, 4> near_off{};
+    for (size_t i = 0; i < samples.size(); ++i)
+        near_off[i] = s.at(samples[i][0], samples[i][1]);
+
+    ap.orange_peel_strength = 1.0f;
+    s.r.set_appearance(ap);
+    s.draw();
+    std::array<std::array<int, 4>, 4> near_on{};
+    for (size_t i = 0; i < samples.size(); ++i)
+        near_on[i] = s.at(samples[i][0], samples[i][1]);
+    CHECK(sum_abs_diff(near_on, near_off) > 10); // a real, visible difference close up, not rounding noise
+
+    // The SAME points, ~200 m out: orange peel's own LOD fade (detail_fade_at, shared with the seam/chip
+    // terms test_weathering_detail already pins) must have faded it to nothing.
+    s.r.remove_instance(near_plate);
+    const uint32_t far_plate = add_rect(s.r, -3.9f, -3.9f, 3.9f, 3.9f, -190.0f, {0.5f, 0.5f, 0.5f, 1}, 0);
+    InstanceDesc fd = s.r.instance_desc(far_plate);
+    fd.metalness = 0.0f;
+    fd.roughness = 0.5f;
+    s.r.set_instance(far_plate, fd);
+    s.draw();
+    std::array<std::array<int, 4>, 4> far_on{};
+    for (size_t i = 0; i < samples.size(); ++i)
+        far_on[i] = s.at(samples[i][0], samples[i][1]);
+
+    ap.orange_peel_strength = 0.0f;
+    s.r.set_appearance(ap);
+    s.draw();
+    std::array<std::array<int, 4>, 4> far_off{};
+    for (size_t i = 0; i < samples.size(); ++i)
+        far_off[i] = s.at(samples[i][0], samples[i][1]);
+    CHECK(sum_abs_diff(far_on, far_off) <= 2);
+}
+
 // Unpainted/bare steel (shaders.h's realistic_surface, its `bare_steel_like` term): a base colour close to
 // grey AND dark -- "Unpainted steel"'s own mill-scale tone, the brief's own hull-interior reference photo
 // -- reads a clear rust cast even with no waterline or underside nearby at all (both plates here are far
 // from the camera too, isolating this from the close-range seam/chip/unevenness terms). An ordinary
 // bright, saturated paint colour at the very same position is not mistaken for it. The steel colour below
-// is "Unpainted steel"'s own hex (#767a78) as a painted structure's colour actually reaches the shader --
-// un-gamma-decoded (fs_main's FLAG_COLORS_SRGB path is never set for paint, see sceneSync.ts) -- not a
-// linear-light guess, so this pins the real threshold calibration, not just "some dark grey".
+// is "Unpainted steel"'s own hex (#767a78) DECODED TO LINEAR, as a painted structure's colour actually
+// reaches the shader: three.js' own ColorManagement (enabled by default) decodes a paint hex to linear
+// before it ever reaches the geometry's "color" attribute, and sceneSync.ts's packColorsInto packs that
+// already-linear value unchanged -- confirmed directly against the running three.js this viewer ships
+// (`new THREE.Color('#767a78')` -> ~0.181, 0.195, 0.188), not assumed from the flag alone. An earlier round
+// of this test used the raw, un-decoded hex fraction instead (~0.463, 0.478, 0.471) on the mistaken belief
+// that FLAG_COLORS_SRGB being off for paint meant no decode had happened anywhere in the pipeline; it had
+// already happened, in JS, before the colour ever reached this renderer -- see realistic_surface's own
+// comment for why FLAG_COLORS_SRGB staying off there is correct.
 void test_weathering_unpainted_steel(NativeDevice &dev) {
     Stage s(dev, -4, 4, -4, 4);
     // A real (not clipped-away) ~200 m view: the default orthographic Stage's own far plane (100) would
@@ -2136,7 +2287,7 @@ void test_weathering_unpainted_steel(NativeDevice &dev) {
     // kViewFar (50 km) leaves it comfortably visible.
     s.perspective(10, 30, kViewNear, kViewFar);
     s.plane_z = -190.0f;
-    const uint32_t steel = add_rect(s.r, -3.9f, -3.9f, -0.1f, 3.9f, -190.0f, {0.4627f, 0.4784f, 0.4706f, 1}, 0);
+    const uint32_t steel = add_rect(s.r, -3.9f, -3.9f, -0.1f, 3.9f, -190.0f, {0.1812f, 0.1946f, 0.1878f, 1}, 0);
     const uint32_t paint = add_rect(s.r, 0.1f, -3.9f, 3.9f, 3.9f, -190.0f, {0.95f, 0.75f, 0.05f, 1}, 0);
     for (uint32_t id : {steel, paint}) {
         InstanceDesc d = s.r.instance_desc(id);
@@ -2148,6 +2299,7 @@ void test_weathering_unpainted_steel(NativeDevice &dev) {
     AppearanceDesc ap;
     ap.realistic = true;
     ap.jitter_strength = 0.0f;
+    ap.orange_peel_strength = 0.0f; // a separate fine normal perturbation (see test_orange_peel); isolated here
     ap.waterline_z = -1000.0f;
 
     ap.weathering_strength = 0.0f;
@@ -2166,8 +2318,8 @@ void test_weathering_unpainted_steel(NativeDevice &dev) {
     // and darkest of all in blue -- so mixing toward it widens red-over-blue into a clear warm cast, even
     // though every channel itself drops a little (this is a stain, not a brightening).
     CHECK(steel_on[0] - steel_on[2] > steel_off[0] - steel_off[2] + 15);
-    CHECK(steel_on[0] > steel_on[2] + 10);  // red over blue: a warm cast, not just a darkening
-    CHECK(std::abs(paint_on[0] - paint_off[0]) <= 4);  // the bright paint is not pulled toward rust the same way
+    CHECK(steel_on[0] > steel_on[2] + 10);            // red over blue: a warm cast, not just a darkening
+    CHECK(std::abs(paint_on[0] - paint_off[0]) <= 4); // the bright paint is not pulled toward rust the same way
     CHECK(std::abs(paint_on[2] - paint_off[2]) <= 4);
 }
 
@@ -2209,9 +2361,9 @@ void test_shadows(NativeDevice &dev) {
     ap.shadows = true;
     s.r.set_appearance(ap);
     s.draw();
-    const auto shadowed = s.at(0, 0);  // the shadow's own landing point
-    const auto lit = s.at(6, -6);      // well clear of the caster and its shadow: normally lit
-    CHECK(lit[1] > shadowed[1] + 10);  // visibly darker in the shadow, not rounding noise
+    const auto shadowed = s.at(0, 0); // the shadow's own landing point
+    const auto lit = s.at(6, -6);     // well clear of the caster and its shadow: normally lit
+    CHECK(lit[1] > shadowed[1] + 10); // visibly darker in the shadow, not rounding noise
 
     // Off in engineering mode: both points are flat, equally-angled plates under the SAME camera headlight
     // (no sun, no shadow query at all) once realistic is off, whatever AppearanceDesc::shadows still says.
@@ -2575,9 +2727,12 @@ int main() {
     test_emissive(*dev);
     test_point_lights(*dev);
     test_segment_finish(*dev);
+    test_steel_material(*dev);
+    test_steel_material_unpainted_overrides_heuristic(*dev);
     test_environment(*dev);
     test_appearance(*dev);
     test_weathering_detail(*dev);
+    test_orange_peel(*dev);
     test_weathering_unpainted_steel(*dev);
     test_shadows(*dev);
     test_shadows_empty_scene(*dev);

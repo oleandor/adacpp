@@ -91,6 +91,11 @@ NativeDevice::NativeDevice(const std::string &backend, bool float_depth_stencil)
     WGPULimits required = WGPU_LIMITS_INIT;
     required.maxStorageBufferBindingSize = limits.maxStorageBufferBindingSize;
     required.maxBufferSize = limits.maxBufferSize;
+    // Group 0 (frame, instances, segstate, visible clusters, emissive ramps, steel materials) + group 1
+    // (vtx, colors, morph, prim) is 9 vertex-stage storage buffers, one past the spec's own guaranteed
+    // minimum of 8 -- ask for what the adapter actually has (every adapter this renderer has run on offers
+    // comfortably more).
+    required.maxStorageBuffersPerShaderStage = limits.maxStorageBuffersPerShaderStage;
 
     struct DeviceResult {
         WGPUDevice device = nullptr;
