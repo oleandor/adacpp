@@ -86,6 +86,12 @@ enum SegmentFlags : uint32_t {
     // The colour override is a matte surface (metalness 0, roughness 1: three.js' default
     // MeshStandardMaterial, e.g. the selection highlight), not the instance's own material.
     kSegmentMatte = 1u << 1,
+    // set_segment_finish() gave this segment its own roughness (bits 24..31, 0..255 -> 0..1), independent
+    // of any colour override above: a structure's own paint "finish" (semi-gloss/matte), not a selection
+    // highlight. Kept apart from kSegmentMatte (hard-coded fully matte, metalness 0 too) on purpose: a
+    // painted finish is a continuous roughness over the structure's OWN colour and metalness, not a flat
+    // stand-in material.
+    kSegmentFinish = 1u << 3,
 };
 
 // Sprite flags. Keep in step with the WGSL constants in shaders.h and with the TypeScript bridge.
@@ -369,6 +375,11 @@ public:
     // Segments `segments[0 .. count)` of an instance glow with `ramp` (kNoRamp: as the instance does), over
     // InstanceDesc::emissive: one object of a batched geometry. Kept apart from set_segment_states().
     void set_segment_emissive(uint32_t instance, const uint32_t *segments, size_t count, uint32_t ramp);
+    // Segments `segments[0 .. count)` of an instance get their OWN roughness (clamped 0..1), over
+    // InstanceDesc::roughness -- a structure's own paint "finish" (semi-gloss vs matte), one object of a
+    // batched geometry, kept apart from set_segment_states() the same way set_segment_emissive is.
+    // `roughness < 0` clears the override: the segment reads the instance's own roughness again.
+    void set_segment_finish(uint32_t instance, const uint32_t *segments, size_t count, float roughness);
     // Particle emitters (EmitterDesc); each draws at most kMaxParticlesPerEmitter at once.
     static constexpr uint32_t kMaxParticlesPerEmitter = 4096;
     uint32_t add_emitter();

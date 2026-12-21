@@ -1132,6 +1132,7 @@ struct Renderer::Impl {
         InstanceDesc desc;
         std::vector<uint32_t> segstate; // 2 per segment
         std::vector<uint8_t> seg_ramp;  // per segment: its own emissive ramp slot (0 = none), see set_segment_emissive
+        std::vector<uint8_t> seg_rough; // per segment: its own roughness + 1 (0 = none), see set_segment_finish
         std::vector<uint8_t> cluster_hidden; // per cluster (only allocated when any_seg_hidden)
         bool any_seg_hidden = false;
         bool cluster_hidden_dirty = false;
@@ -2230,15 +2231,18 @@ struct Renderer::Impl {
         const size_t at = out.size();
         out.insert(out.end(), inst->segstate.begin(), inst->segstate.end());
         const auto &open = geometry(inst->geometry).open_segments;
-        // A segment's own emissive ramp in bits 8..15 of its flags (the shader's segstate contract), and whether
-        // it is an open surface (SEGMENT_OPEN).
+        // A segment's own emissive ramp in bits 8..15 of its flags (the shader's segstate contract), its own
+        // roughness override (set_segment_finish) in bits 24..31 (kSegmentFinish set), and whether it is an
+        // open surface (SEGMENT_OPEN).
         for (size_t s = 0; 2 * s + 1 < inst->segstate.size(); ++s) {
             uint32_t &flags = out[at + 2 * s + 1];
-            flags &= ~(0xff00u | kSegmentOpen);
+            flags &= ~(0xff00u | kSegmentOpen | kSegmentFinish | 0xff000000u);
             if (s < open.size() && open[s])
                 flags |= kSegmentOpen;
             if (s < inst->seg_ramp.size() && inst->seg_ramp[s] && ramp_slot(inst->seg_ramp[s] - 1u))
                 flags |= uint32_t(inst->seg_ramp[s]) << 8;
+            if (s < inst->seg_rough.size() && inst->seg_rough[s])
+                flags |= kSegmentFinish | (uint32_t(inst->seg_rough[s] - 1) << 24);
         }
         inst->seg_dirty = false;
     }
@@ -4346,6 +4350,19 @@ void Renderer::set_segment_emissive(uint32_t instance, const uint32_t *segments,
     for (size_t i = 0; i < count; ++i)
         if (segments[i] < n)
             inst.seg_ramp[segments[i]] = s;
+    inst.seg_dirty = true;
+    impl_->segstate_dirty = true;
+}
+
+void Renderer::set_segment_finish(uint32_t instance, const uint32_t *segments, size_t count, float roughness) {
+    auto &inst = impl_->instance(instance);
+    const size_t n = inst.segstate.size() / 2;
+    if (inst.seg_rough.size() != n)
+        inst.seg_rough.assign(n, 0);
+    const uint8_t s = roughness < 0.0f ? 0 : uint8_t(std::clamp(roughness, 0.0f, 1.0f) * 255.0f) + 1;
+    for (size_t i = 0; i < count; ++i)
+        if (segments[i] < n)
+            inst.seg_rough[segments[i]] = s;
     inst.seg_dirty = true;
     impl_->segstate_dirty = true;
 }

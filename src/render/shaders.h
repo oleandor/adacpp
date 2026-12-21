@@ -98,6 +98,7 @@ const FLAG_DEPTH_OFFSET: u32 = 4096u; // overlays (faces, lines, points): see in
 const FLAG_DASHED: u32 = 8192u; // internal: dashed lines
 const SEGMENT_MATTE: u32 = 2u; // segment state flag: the colour override is a matte surface
 const SEGMENT_OPEN: u32 = 4u;  // segment state flag, set by the renderer: not a closed surface, so never capped
+const SEGMENT_FINISH: u32 = 8u; // segment state flag: Renderer::set_segment_finish gave it its own roughness
 const FLAG_UNDERLAY: u32 = 32768u; // lines under the model (a ground grid): drawn first and pushed back
 const FLAG_CAPPED: u32 = 65536u; // its cut is capped; the renderer picks the instances, the shaders do not read it
 const FLAG_ON_TOP: u32 = 131072u; // drawn last with no depth test; the renderer picks the pipeline, as above
@@ -239,6 +240,13 @@ fn shade_vertex_at(inst: Instance, vi: u32, seg: i32, wp: vec4<f32>, clip_pos: v
             if ((segstate[(inst.seg_base + u32(seg)) * 2u + 1u] & SEGMENT_MATTE) != 0u) {
                 material = vec4<f32>(0.0, 1.0, 1.0, material.w);
             }
+        }
+        // A segment's own paint finish (Renderer::set_segment_finish): its own roughness, bits 24..31,
+        // over the structure's own metalness -- independent of any colour override above.
+        let finish_flags = segstate[(inst.seg_base + u32(seg)) * 2u + 1u];
+        if ((finish_flags & SEGMENT_FINISH) != 0u) {
+            let rough = f32((finish_flags >> 24u) & 0xffu) / 255.0;
+            material = vec4<f32>(material.x, rough, material.z, material.w);
         }
     }
     var out: VOut;

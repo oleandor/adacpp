@@ -1914,6 +1914,50 @@ void test_point_lights(NativeDevice &dev) {
     CHECK(!s.r.animating());
 }
 
+// A segment's own paint finish (Renderer::set_segment_finish): semi-gloss (low roughness) vs matte (high
+// roughness), overriding just that segment's roughness, independent of any colour override. Read via
+// image-based lighting (the same mechanism test_environment below pins), not a point light: a flat metal
+// mirror facing a camera straight above it reflects the sky's own zenith, and the environment is
+// prefiltered into roughness-selected mips (shaders.h's own comment on env_spec), so a rough finish
+// blends that small bright patch into the mostly-dark sky around it, dimmer than a near-mirror finish
+// that reads close to the patch itself -- with no exact-alignment singularity to make the comparison
+// fragile, unlike a specular point-light highlight would be straight under the light.
+void test_segment_finish(NativeDevice &dev) {
+    Stage s(dev, -2, 2, -2, 2);
+    const uint32_t rect = add_rect(s.r, -2, -2, 2, 2, 0, {1, 1, 1, 1}, 0);
+    InstanceDesc d = s.r.instance_desc(rect);
+    d.metalness = 1.0f;
+    d.roughness = 1.0f; // fully blurred: the sky's own average, mostly the dark sky around the bright patch
+    s.r.set_instance(rect, d);
+    s.r.set_lighting(0, 0);
+    EnvironmentDesc env;
+    env.enabled = true;
+    s.r.set_environment(env);
+    // An equirectangular sky, black but for a small bright patch at the zenith -- the direction this flat,
+    // +z-facing mirror reflects into when seen from straight above.
+    const uint32_t w = 32, h = 16;
+    std::vector<float> sky(size_t(w) * h * 3, 0.0f);
+    for (uint32_t y = 0; y < 2; ++y)
+        for (uint32_t x = 0; x < w; ++x)
+            for (uint32_t c = 0; c < 3; ++c) sky[(size_t(y) * w + x) * 3 + c] = 5.0f;
+    s.r.set_environment_map(sky.data(), w, h);
+    s.draw();
+    const auto blurred = s.at(0, 0);
+
+    const uint32_t seg0 = 0;
+    s.r.set_segment_finish(rect, &seg0, 1, 0.02f); // near-mirror: close to the unprefiltered sky itself
+    s.draw();
+    const auto sharp = s.at(0, 0);
+    CHECK(sharp[0] > blurred[0]); // closer to the bright patch, not the whole sky's dark average
+
+    s.r.set_segment_finish(rect, &seg0, 1, -1.0f); // clear it: back to the instance's own (rough) material
+    s.draw();
+    CHECK(s.shows(0, 0, blurred[0], blurred[1], blurred[2]));
+    s.r.reset_environment_map();
+    env.enabled = false;
+    s.r.set_environment(env);
+}
+
 // Image-based lighting: a metal lit by nothing but the environment, and how roughness spreads its reflection.
 void test_environment(NativeDevice &dev) {
     Stage s(dev, -2, 2, -2, 2);
@@ -2480,6 +2524,7 @@ int main() {
     test_hdr_target(*dev);
     test_emissive(*dev);
     test_point_lights(*dev);
+    test_segment_finish(*dev);
     test_environment(*dev);
     test_appearance(*dev);
     test_weathering_detail(*dev);

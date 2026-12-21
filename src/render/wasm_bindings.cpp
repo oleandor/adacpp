@@ -370,6 +370,11 @@ public:
     void set_segment_emissive(uint32_t instance, uintptr_t segments, uint32_t count, int ramp) {
         renderer_->set_segment_emissive(instance, ptr<uint32_t>(segments), count, ramp < 0 ? kNoRamp : uint32_t(ramp));
     }
+    // `count` segment indices (u32) in the heap get their own roughness (0..1), a structure's own paint
+    // finish over the instance's own roughness; `roughness` < 0 clears the override.
+    void set_segment_finish(uint32_t instance, uintptr_t segments, uint32_t count, float roughness) {
+        renderer_->set_segment_finish(instance, ptr<uint32_t>(segments), count, roughness);
+    }
     uint32_t add_emitter() {
         return renderer_->add_emitter();
     }
@@ -909,6 +914,7 @@ EMSCRIPTEN_BINDINGS(adacpp_render) {
         .function("removeEmissiveRamp", &WebRenderer::remove_emissive_ramp)
         .function("setInstanceEmissive", &WebRenderer::set_instance_emissive)
         .function("setSegmentEmissive", &WebRenderer::set_segment_emissive)
+        .function("setSegmentFinish", &WebRenderer::set_segment_finish)
         .function("addEmitter", &WebRenderer::add_emitter)
         .function("setEmitter", &WebRenderer::set_emitter)
         .function("removeEmitter", &WebRenderer::remove_emitter)
