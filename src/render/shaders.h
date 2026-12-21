@@ -1004,12 +1004,16 @@ fn shadow_factor(world: vec3<f32>, n: vec3<f32>, l: vec3<f32>) -> f32 {
     return raw;
 }
 
-fn ibl(n: vec3<f32>, v: vec3<f32>, diffuse: vec3<f32>, f0: vec3<f32>, rough: f32, specular: bool) -> vec3<f32> {
+// `n_spec`: the normal the specular reflection/lookup uses, separate from `n` (the diffuse irradiance
+// sample) -- orange peel (shaders.h's own fx::orange_peel_normal, called once in fs_main) perturbs only
+// this one, the same real-world reason a painted panel's orange peel shows as a waviness in its
+// reflections/highlights but never visibly roughens its flat, diffuse-lit colour.
+fn ibl(n: vec3<f32>, n_spec: vec3<f32>, v: vec3<f32>, diffuse: vec3<f32>, f0: vec3<f32>, rough: f32, specular: bool) -> vec3<f32> {
     let irr = textureSampleLevel(env_irr, env_samp, env_uv(n), 0.0).rgb;
     var c = diffuse * irr / PI;
     if (specular) {
-        let ndv = clamp(dot(n, v), 1e-4, 1.0);
-        let r = reflect(-v, n);
+        let ndv = clamp(dot(n_spec, v), 1e-4, 1.0);
+        let r = reflect(-v, n_spec);
         let pre = textureSampleLevel(env_spec, env_samp, env_uv(r), rough * frame.fx.z).rgb;
         let lut = clamp(vec2<f32>(ndv, rough), vec2<f32>(1.0 / 64.0), vec2<f32>(63.0 / 64.0));
         let ab = textureSampleLevel(env_brdf, env_samp, lut, 0.0).rg;
@@ -1083,11 +1087,17 @@ fn value_noise3(p: vec3<f32>) -> f32 {
 }
 
 // Painted steel's own "orange peel" texture and small surface irregularities (effects.h
-// AppearanceDesc::orange_peel_strength x a material's own multiplier, VOut.steel.x): a fine (~6 cm period),
-// deterministic world-space bump, perturbing the shading normal by its own central-difference slope in two
-// tangent directions -- no texture, no UVs, so it costs nothing per material and scales to any number of
-// instances. `strength` is the caller's own already-LOD-faded amount (see detail_fade_at): 0 returns `n`
-// unchanged, skipping the noise lookups entirely.
+// AppearanceDesc::orange_peel_strength x a material's own multiplier, VOut.steel.x): a fine (~2.5 cm
+// period), deterministic world-space bump, perturbing the shading normal by its own central-difference
+// slope in two tangent directions -- no texture, no UVs, so it costs nothing per material and scales to
+// any number of instances. Real orange peel is a MICRON-scale film texture: by itself it barely changes
+// how much light a diffuse surface scatters (Lambertian shading is a slow, smooth function of the normal),
+// but it visibly wobbles a SPECULAR highlight or reflection, which is a sharp, fast function of it,
+// especially at low roughness -- the amplitude below is tuned to roughly a 1-2 degree tilt even at full
+// strength, deliberately far too small to read as a diffuse-lit bump, and fs_main only ever feeds the
+// result into the specular/reflection terms (n_spec), never the diffuse one. `strength` is the caller's
+// own already-LOD-faded amount (see detail_fade_at): 0 returns `n` unchanged, skipping the noise lookups
+// entirely.
 fn orange_peel_normal(world: vec3<f32>, n: vec3<f32>, strength: f32) -> vec3<f32> {
     if (strength <= 0.0005) {
         return n;
@@ -1095,7 +1105,7 @@ fn orange_peel_normal(world: vec3<f32>, n: vec3<f32>, strength: f32) -> vec3<f32
     let up = select(vec3<f32>(0.0, 0.0, 1.0), vec3<f32>(1.0, 0.0, 0.0), abs(n.z) > 0.99);
     let t = normalize(cross(up, n));
     let b = cross(n, t);
-    let freq = 16.0; // ~1/16 m period: a fine paint-film ripple, not a visible dent
+    let freq = 40.0; // ~1/40 m period: a fine paint-film ripple, finer than a visible dent or weave
     let e = 0.25;    // finite-difference step, in lattice units (freq already applied to `p`)
     let p = world * freq;
     let h0 = value_noise3(p);
@@ -1103,7 +1113,9 @@ fn orange_peel_normal(world: vec3<f32>, n: vec3<f32>, strength: f32) -> vec3<f32
     let hb = value_noise3(p + b * e);
     let slope_t = (ht - h0) / e;
     let slope_b = (hb - h0) / e;
-    let amount = strength * 0.5; // keeps the perturbation subtle even at full strength
+    // ~1/8 of the old (too strong, visibly "hammered") amplitude: a barely-there tilt, only ever visible
+    // where the specular/reflection terms are themselves sensitive to it (a sharp, low-roughness highlight).
+    let amount = strength * 0.06;
     return normalize(n - (t * slope_t + b * slope_b) * amount);
 }
 
@@ -1280,11 +1292,14 @@ fn fs_main(in: VOut) -> @location(0) vec4<f32> {
             n = -n; // double-sided: light the face the camera sees
         }
         // Painted steel's own orange peel (effects.h AppearanceDesc::orange_peel_strength x in.steel.x,
-        // this segment's own SteelMaterial multiplier): perturbs the shading normal alone, before `l`/`v`
-        // are used below, and fades out at distance exactly as the other fine detail terms do.
+        // this segment's own SteelMaterial multiplier): `n_spec` ALONE carries it -- every specular/
+        // reflection term below reads `n_spec`, every diffuse one keeps reading the true `n` -- so it only
+        // ever shows up as a waviness in a highlight or a reflection, never as a visible roughening of the
+        // flat, diffuse-lit colour (see orange_peel_normal's own comment for why that is the real thing).
+        var n_spec = n;
         if (frame.appearance.w > 0.5) {
             let peel_strength = frame.appearance2.x * in.steel.x * detail_fade_at(in.world);
-            n = orange_peel_normal(in.world, n, peel_strength);
+            n_spec = orange_peel_normal(in.world, n, peel_strength);
         }
         let l = -frame.light_dir.xyz;
         let metal = clamp(in.material.x, 0.0, 1.0);
@@ -1306,7 +1321,7 @@ fn fs_main(in: VOut) -> @location(0) vec4<f32> {
         let irradiance = frame.params.y * clamp(dot(n, l), 0.0, 1.0) * shadow * sun_tint;
         var out_rgb = diffuse * (vec3<f32>(frame.params.x) + irradiance) / PI;
         if (specular) {
-            out_rgb = out_rgb + irradiance * brdf_ggx(l, v, n, f0, rough);
+            out_rgb = out_rgb + irradiance * brdf_ggx(l, v, n_spec, f0, rough);
         }
         // Point lights, three.js' PointLight (getDistanceAttenuation).
         for (var i = 0u; FX && i < min(frame.fx_info.x, 16u); i = i + 1u) {
@@ -1322,11 +1337,11 @@ fn fs_main(in: VOut) -> @location(0) vec4<f32> {
             let e = pl.color_decay.rgb * (fall * clamp(dot(n, ld), 0.0, 1.0));
             out_rgb = out_rgb + e * diffuse / PI;
             if (specular) {
-                out_rgb = out_rgb + e * brdf_ggx(ld, v, n, f0, rough);
+                out_rgb = out_rgb + e * brdf_ggx(ld, v, n_spec, f0, rough);
             }
         }
         if (FX && (frame.fx_info.y & FX_IBL) != 0u) {
-            out_rgb = out_rgb + ibl(n, v, diffuse, f0, rough, specular);
+            out_rgb = out_rgb + ibl(n, n_spec, v, diffuse, f0, rough, specular);
         }
         rgb = out_rgb;
     }

@@ -2199,12 +2199,15 @@ void test_weathering_detail(NativeDevice &dev) {
 }
 
 // Painted steel's "orange peel" (effects.h AppearanceDesc::orange_peel_strength, shaders.h's
-// orange_peel_normal): a fine, world-position-dependent normal perturbation, read through a grazing
-// (low-elevation) sun so a flat, uniformly-coloured plate's own diffuse term becomes sensitive to it (a
-// surface lit nearly edge-on shows a bump that a straight-on light would barely shade at all -- the same
-// reason raking light reveals a wall's texture). Four points a few noise periods apart (the noise repeats
-// every ~1/16 m) are summed so no single sample can land on a lucky zero-crossing of the perturbation and
-// make the test flaky. Isolated from every other weathering term (weathering/jitter both 0, shadows off).
+// orange_peel_normal): a fine, world-position-dependent perturbation of `n_spec` ALONE (fs_main) -- it
+// must leave a pure Lambert (diffuse-only) surface completely untouched, and only ever show up as a
+// difference where the SPECULAR term is itself sensitive to a small normal tilt: a low-roughness surface
+// near its own mirror direction (the sun close to straight overhead of this flat, +z-facing plate, read
+// through the Stage's own orthographic camera, where fs_main's `v` and `l` both come out equal to the sun
+// direction -- so a base normal already close to it sits deep in the GGX lobe's own sharp peak, where even
+// a barely-there tilt is highly visible). Four points a few noise periods apart (the noise repeats every
+// ~1/40 m) are summed so no single sample can land on a lucky zero-crossing and make the test flaky.
+// Isolated from every other weathering term (weathering/jitter both 0, shadows off).
 void test_orange_peel(NativeDevice &dev) {
     Stage s(dev, -4, 4, -4, 4);
     const std::array<std::array<float, 2>, 4> samples{{{-1.2f, -0.9f}, {-0.3f, 1.1f}, {0.6f, -0.4f}, {1.5f, 0.7f}}};
@@ -2215,33 +2218,55 @@ void test_orange_peel(NativeDevice &dev) {
                 total += std::abs(a[i][c] - b[i][c]);
         return total;
     };
+    auto sample_all = [&](Stage &st) {
+        std::array<std::array<int, 4>, 4> out{};
+        for (size_t i = 0; i < samples.size(); ++i)
+            out[i] = st.at(samples[i][0], samples[i][1]);
+        return out;
+    };
 
-    const uint32_t near_plate = add_rect(s.r, -3.9f, -3.9f, 3.9f, 3.9f, 9.0f, {0.5f, 0.5f, 0.5f, 1}, 0);
-    InstanceDesc nd = s.r.instance_desc(near_plate);
-    nd.metalness = 0.0f;
-    nd.roughness = 0.5f;
-    s.r.set_instance(near_plate, nd);
-    s.r.set_lighting(0.05f, 3.0f); // almost no ambient floor: the grazing sun's own n.l term must carry it
+    s.r.set_lighting(0.05f, 3.0f); // almost no ambient floor: the direct sun term must carry it
     AppearanceDesc ap;
     ap.realistic = true;
     ap.jitter_strength = 0.0f;
     ap.weathering_strength = 0.0f;
     ap.shadows = false;
-    ap.sun_elevation = 0.12f; // a grazing ~7 deg sun: sensitive to a small normal perturbation
+    ap.sun_elevation = 1.5f; // close to straight overhead: the Stage's own ortho v and l land near this
+                             // flat plate's own normal, deep in a low-roughness GGX lobe's peak (see above)
 
+    // A pure Lambert plate (no specular lobe at all): orange peel reads `n_spec`, nothing else, so this
+    // must show NO difference whatsoever, however strong.
+    const uint32_t lambert_plate = add_rect(s.r, -3.9f, -3.9f, 3.9f, 3.9f, 9.0f, {0.5f, 0.5f, 0.5f, 1}, 0);
+    InstanceDesc ld = s.r.instance_desc(lambert_plate);
+    ld.metalness = 0.0f;
+    ld.roughness = 0.5f;
+    ld.specular = false;
+    s.r.set_instance(lambert_plate, ld);
     ap.orange_peel_strength = 0.0f;
     s.r.set_appearance(ap);
     s.draw();
-    std::array<std::array<int, 4>, 4> near_off{};
-    for (size_t i = 0; i < samples.size(); ++i)
-        near_off[i] = s.at(samples[i][0], samples[i][1]);
-
+    const auto lambert_off = sample_all(s);
     ap.orange_peel_strength = 1.0f;
     s.r.set_appearance(ap);
     s.draw();
-    std::array<std::array<int, 4>, 4> near_on{};
-    for (size_t i = 0; i < samples.size(); ++i)
-        near_on[i] = s.at(samples[i][0], samples[i][1]);
+    const auto lambert_on = sample_all(s);
+    CHECK(sum_abs_diff(lambert_on, lambert_off) == 0); // a diffuse-only surface never sees it, at any strength
+    s.r.remove_instance(lambert_plate);
+
+    // A smooth (low-roughness) specular plate, same position: now it must show a real difference close up.
+    const uint32_t near_plate = add_rect(s.r, -3.9f, -3.9f, 3.9f, 3.9f, 9.0f, {0.5f, 0.5f, 0.5f, 1}, 0);
+    InstanceDesc nd = s.r.instance_desc(near_plate);
+    nd.metalness = 0.0f;
+    nd.roughness = 0.12f;
+    s.r.set_instance(near_plate, nd);
+    ap.orange_peel_strength = 0.0f;
+    s.r.set_appearance(ap);
+    s.draw();
+    const auto near_off = sample_all(s);
+    ap.orange_peel_strength = 1.0f;
+    s.r.set_appearance(ap);
+    s.draw();
+    const auto near_on = sample_all(s);
     CHECK(sum_abs_diff(near_on, near_off) > 10); // a real, visible difference close up, not rounding noise
 
     // The SAME points, ~200 m out: orange peel's own LOD fade (detail_fade_at, shared with the seam/chip
@@ -2250,19 +2275,14 @@ void test_orange_peel(NativeDevice &dev) {
     const uint32_t far_plate = add_rect(s.r, -3.9f, -3.9f, 3.9f, 3.9f, -190.0f, {0.5f, 0.5f, 0.5f, 1}, 0);
     InstanceDesc fd = s.r.instance_desc(far_plate);
     fd.metalness = 0.0f;
-    fd.roughness = 0.5f;
+    fd.roughness = 0.12f;
     s.r.set_instance(far_plate, fd);
     s.draw();
-    std::array<std::array<int, 4>, 4> far_on{};
-    for (size_t i = 0; i < samples.size(); ++i)
-        far_on[i] = s.at(samples[i][0], samples[i][1]);
-
+    const auto far_on = sample_all(s);
     ap.orange_peel_strength = 0.0f;
     s.r.set_appearance(ap);
     s.draw();
-    std::array<std::array<int, 4>, 4> far_off{};
-    for (size_t i = 0; i < samples.size(); ++i)
-        far_off[i] = s.at(samples[i][0], samples[i][1]);
+    const auto far_off = sample_all(s);
     CHECK(sum_abs_diff(far_on, far_off) <= 2);
 }
 

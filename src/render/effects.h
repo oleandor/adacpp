@@ -107,12 +107,16 @@ struct AppearanceDesc {
     // 0..1: a fine (few-cm period), high-frequency perturbation of the shading normal -- painted steel's
     // own "orange peel" texture and small surface irregularities, not a real bump map (no texture, no UVs:
     // a deterministic world-space noise field, see shaders.h's orange_peel_normal). 0 = a perfectly smooth
-    // paint film. A SteelMaterial's own `orange_peel` (set_steel_materials) multiplies this per material
-    // (a material with none of its own, e.g. a glossy custom colour, can turn it off without touching this
-    // global knob); with no material assigned to a segment, the multiplier is 1 (the plain global amount).
-    // Like the weathering detail terms, it fades out with distance/screen size (shaders.h's detail_fade) so
-    // a far view stays as clean as a plain colour and the cost is only ever paid up close.
-    float orange_peel_strength = 0.4f;
+    // paint film. Deliberately subtle even at 1.0 (a real orange-peel film is barely there at all): only
+    // ever fed into the SPECULAR/reflection terms (shaders.h fs_main's `n_spec`), never the diffuse one, so
+    // it reads as a waviness in a highlight or reflection, not a roughening of the surface's own flat,
+    // diffuse-lit colour -- the one real orange peel actually has. A SteelMaterial's own `orange_peel`
+    // (set_steel_materials) multiplies this per material (a material with none of its own, e.g. a glossy
+    // custom colour, can turn it off without touching this global knob); with no material assigned to a
+    // segment, the multiplier is 1 (the plain global amount). Like the weathering detail terms, it fades
+    // out with distance/screen size (shaders.h's detail_fade) so a far view stays as clean as a plain
+    // colour and the cost is only ever paid up close.
+    float orange_peel_strength = 0.15f;
 };
 
 // Clamps every field to a valid, stable range (jitter/weathering/orange-peel strength to 0..1); pure data
