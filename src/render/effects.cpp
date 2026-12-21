@@ -155,6 +155,20 @@ constexpr float kAcesIn[9] = {0.59719f, 0.07600f, 0.02840f, 0.35458f, 0.90834f, 
 constexpr float kAcesOut[9] = {1.60475f,  -0.10208f, -0.00327f, -0.53108f, 1.10813f,
                                -0.07276f, -0.07367f, -0.00605f, 1.07602f};
 
+// Plain vec3 helpers for brdf_ggx below -- this file otherwise has no vector math of its own (ramp_value,
+// tone_map etc. work componentwise), so these are kept local and minimal rather than pulled from a shared
+// header the GPU side does not use either (shaders.h writes the same few operations out by hand in WGSL).
+float dot3(const V3 &a, const V3 &b) {
+    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+}
+V3 add3(const V3 &a, const V3 &b) {
+    return {a[0] + b[0], a[1] + b[1], a[2] + b[2]};
+}
+V3 normalize3(const V3 &v) {
+    const float len = std::sqrt(std::max(dot3(v, v), 1e-20f));
+    return {v[0] / len, v[1] / len, v[2] / len};
+}
+
 } // namespace
 
 float flicker_value(uint32_t seed, double t, float rate, float amount) {
@@ -176,6 +190,31 @@ std::array<float, 3> ramp_value(const EmissiveRampDesc &ramp, double t) {
     for (int k = 0; k < 3; ++k)
         out[k] = (ramp.hot_color[k] + (ramp.cool_color[k] - ramp.hot_color[k]) * w) * i;
     return out;
+}
+
+std::array<float, 3> fresnel_schlick(float vdh, const std::array<float, 3> &f0) {
+    vdh = clamp01(vdh);
+    const float p = std::pow(1.0f - vdh, 5.0f);
+    return {f0[0] + (1.0f - f0[0]) * p, f0[1] + (1.0f - f0[1]) * p, f0[2] + (1.0f - f0[2]) * p};
+}
+
+std::array<float, 3> brdf_ggx(const std::array<float, 3> &l, const std::array<float, 3> &v,
+                              const std::array<float, 3> &n, const std::array<float, 3> &f0, float roughness) {
+    const float alpha = roughness * roughness;
+    const V3 h = normalize3(add3(l, v));
+    const float ndl = clamp01(dot3(n, l));
+    const float ndv = clamp01(dot3(n, v));
+    const float ndh = clamp01(dot3(n, h));
+    const float vdh = clamp01(dot3(v, h));
+    const auto f = fresnel_schlick(vdh, f0);
+    const float a2 = alpha * alpha;
+    const float gv = ndl * std::sqrt(a2 + (1.0f - a2) * ndv * ndv);
+    const float gl = ndv * std::sqrt(a2 + (1.0f - a2) * ndl * ndl);
+    const float vis = 0.5f / std::max(gv + gl, 1e-6f);
+    const float denom = ndh * ndh * (a2 - 1.0f) + 1.0f;
+    const float d = a2 / (3.14159265358979f * denom * denom);
+    const float vd = vis * d;
+    return {f[0] * vd, f[1] * vd, f[2] * vd};
 }
 
 std::array<float, 3> tone_map(ToneMapping op, std::array<float, 3> c, float exposure) {

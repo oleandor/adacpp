@@ -314,6 +314,18 @@ float flicker_value(uint32_t seed, double t, float rate, float amount);
 // An emissive ramp's colour times intensity at time `t` (see EmissiveRampDesc).
 std::array<float, 3> ramp_value(const EmissiveRampDesc &ramp, double t);
 
+// Schlick's Fresnel approximation (f90 = 1, as shaders.h's brdf_ggx uses): `vdh` = dot(view, half-vector),
+// 1 at normal incidence (returns `f0`, the surface's own reflectance looking straight at it) down to 0 at a
+// grazing half-vector (returns 1: every surface looks like a mirror edge-on). `vdh` outside [0, 1] is
+// clamped first, so a caller need not clamp it itself.
+std::array<float, 3> fresnel_schlick(float vdh, const std::array<float, 3> &f0);
+// The direct-light BRDF shaders.h's brdf_ggx evaluates on the GPU, ported here so it can be checked (energy,
+// Fresnel) without a GPU: GGX distribution, height-correlated Smith visibility, Schlick Fresnel above.
+// `l`/`v`/`n` unit vectors (light direction, view direction, surface normal); `roughness` 0..1 (0 = mirror,
+// never fully 0 here -- shaders.h itself never shades with a roughness below 0.0525, see fs_main).
+std::array<float, 3> brdf_ggx(const std::array<float, 3> &l, const std::array<float, 3> &v,
+                              const std::array<float, 3> &n, const std::array<float, 3> &f0, float roughness);
+
 // Tone mapping of a linear colour, as the composite shader does it (exposure applied first), in linear
 // display values 0..1 (before sRGB encoding).
 std::array<float, 3> tone_map(ToneMapping op, std::array<float, 3> rgb, float exposure);

@@ -787,7 +787,9 @@ fn vs_reset(@builtin(vertex_index) vid: u32) -> VOut {
 const PI: f32 = 3.141592653589793;
 
 // three.js MeshStandardMaterial's direct-light BRDF (lights_physical_pars_fragment): GGX distribution,
-// height-correlated Smith visibility, Schlick Fresnel with f90 = 1.
+// height-correlated Smith visibility, Schlick Fresnel with f90 = 1. Ported to the CPU as effects.h/.cpp's
+// fx::brdf_ggx (and fx::fresnel_schlick alone) so it can be checked -- energy, Fresnel -- without a GPU
+// (test_render_effects.cpp); keep the two in step.
 fn brdf_ggx(l: vec3<f32>, v: vec3<f32>, n: vec3<f32>, f0: vec3<f32>, roughness: f32) -> vec3<f32> {
     let alpha = roughness * roughness;
     let h = normalize(l + v);
