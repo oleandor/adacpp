@@ -324,7 +324,7 @@ public:
     }
     // {enabled, levelZ, windSpeed (m/s), windDirection (radians), fetch (m), swellHs (m), swellDirection
     // (radians), swellPeriod (s), waterColor: [r, g, b], transparent, clarity (m of visibility), absorption
-    // (1/m, instead of clarity), opacity, patchSize (m), quality: "low" | "high", reflections,
+    // (1/m, instead of clarity), opacity, patchSize (m), quality: "low" | "high", reflections, shadows,
     // seabed, waterDepth (m, 0 = the model's own bottom), cutaway, cutawayDirection: "camera" | "x" | "y",
     // cutawayPosition (-1..1 across the model), cutawaySteel}; sanitized
     // (fx::sanitize_ocean), so bad values fall back rather than throw.

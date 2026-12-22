@@ -387,6 +387,7 @@ OceanDesc ocean_from_json(const std::string &text) {
         if (o.contains("quality") && o["quality"].is_string())
             d.quality = o["quality"].get<std::string>() == "high" ? OceanQuality::High : OceanQuality::Low;
         d.reflections = flag(o, "reflections", d.reflections);
+        d.shadows = flag(o, "shadows", d.shadows);
         d.seabed = flag(o, "seabed", d.seabed);
         d.water_depth = num(o, "waterDepth", d.water_depth);
         d.cutaway = flag(o, "cutaway", d.cutaway);

@@ -88,8 +88,7 @@ struct AppearanceDesc {
     // sampling uniform/textures) is bound at the top of EVERY render pass that shares the main pipeline
     // layout, including the ocean's own reflection pass, so the reflection pass's opaque draws end up
     // shadowed too (free, since shadows are plain world-space data, not a second lighting pass). The ocean
-    // SURFACE's own shading does not sample them: it has no group-3 binding of its own (ocean_shaders.h
-    // would need a fifth bind group to add one; cheap to skip, not cheap to add).
+    // does not sample them: it has a map of its own, fitted to the model and not to the view (OceanDesc::shadows).
     bool shadows = true;
     bool high_quality_shadows = false;
     // Lighting presets (Visualize's own Sunny/Overcast/Evening): the world-space sun's own elevation/
@@ -234,11 +233,14 @@ struct OceanDesc {
     // World-space side length of the simulated tile (metres); it repeats (FFT spectra are periodic), so this
     // is how far apart the repeat is seen, not a hard limit on the drawn surface.
     float patch_size = 400.0f;
-    // A planar reflection of the opaque scene in the water (a reduced-resolution mirrored render, sampled
-    // in the surface shader with wave-normal distortion, blended by Fresnel with the sky/IBL reflection
-    // outside its silhouette): on by default, off at OceanQuality::Low regardless of this flag (see
-    // ocean_gpu.cpp's reflection_scale_for), so turning it off here only matters at High.
+    // The opaque scene reflected in the water: a mirrored render of it (at half the resolution at
+    // OceanQuality::High, a quarter at Low) that the waves break up, pull long and blur, the more the higher
+    // the steel stands over the water; the sky outside its silhouette.
     bool reflections = true;
+    // The model's shadow on the water, in it, on the seabed and on the cutaway's face, at any height of the sun
+    // and from everything in the model, in view or not. Needs AppearanceDesc::shadows too (the switch for the
+    // shadows on the model itself, which submerged steel already gets).
+    bool shadows = true;
     // A sand floor under the water, hollowed and darkened around the members that stand in it.
     bool seabed = true;
     // Metres of water over the seabed. 0 = where the model ends below the water, or kOceanDefaultDepth when it

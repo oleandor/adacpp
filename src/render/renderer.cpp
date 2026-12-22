@@ -1235,8 +1235,9 @@ struct Renderer::Impl {
     // disturbs what the main pass is about to draw with. Sized at target_w/h scaled down (reflection_scale,
     // 0 = off), lazily (re)built in ensure_reflection_targets().
     TextureRef reflect_msaa_tex, reflect_depth_tex, reflect_resolve_tex;
-    TextureViewRef reflect_msaa_view, reflect_depth_view, reflect_resolve_view;
+    TextureViewRef reflect_msaa_view, reflect_depth_view, reflect_depth_only_view, reflect_resolve_view;
     uint32_t reflect_w = 0, reflect_h = 0;
+    WGPUTextureFormat reflect_formats[2] = {}; // colour and depth: those of the main targets, which can change
     BufferRef reflect_frame_buf, visible_buf_reflect;
     size_t visible_cap_reflect = 0;
     BindGroupRef frame_bind_reflect;
@@ -1269,6 +1270,14 @@ struct Renderer::Impl {
     size_t visible_cap_foot = 0;
     bool footprint_dirty = true;
     float footprint_bed = 0.0f;
+    // The sun's view of the whole model, for its shadow on the water (encode_water_shadow), and the one it was
+    // last drawn with.
+    BufferRef water_shadow_frame_buf, visible_water_shadow_buf;
+    BindGroupRef water_shadow_frame_bind;
+    size_t visible_cap_water_shadow = 0;
+    bool water_shadow_dirty = true;
+    Mat4 water_shadow_vp{};
+
     BufferRef shadow_sample_buf; // group 3's ShadowU uniform
     SamplerRef shadow_sampler;
     BindGroupRef shadow_bind; // group 3, rebuilt only when the shadow textures themselves are (re)built
@@ -1928,10 +1937,13 @@ struct Renderer::Impl {
     // The reflection pass's own targets, sized `w` x `h` (already scaled down from target_w/h by the
     // caller -- see reflection_scale_for). A no-op when unchanged, the same debounce as ensure_targets().
     void ensure_reflection_targets(uint32_t w, uint32_t h) {
-        if (w == reflect_w && h == reflect_h && reflect_resolve_tex)
+        if (w == reflect_w && h == reflect_h && reflect_formats[0] == scene_format() &&
+            reflect_formats[1] == depth_format)
             return;
         reflect_w = w;
         reflect_h = h;
+        reflect_formats[0] = scene_format();
+        reflect_formats[1] = depth_format;
         WGPUTextureDescriptor d = WGPU_TEXTURE_DESCRIPTOR_INIT;
         d.size = {w, h, 1};
         d.sampleCount = kSampleCount;
@@ -1942,10 +1954,14 @@ struct Renderer::Impl {
         reflect_msaa_view.reset(wgpuTextureCreateView(reflect_msaa_tex.get(), nullptr));
         d.label = sv("adacpp.reflect_depth");
         d.format = depth_format;
+        d.usage = WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_TextureBinding;
         reflect_depth_tex.reset(wgpuDeviceCreateTexture(device, &d));
         reflect_depth_view.reset(wgpuTextureCreateView(reflect_depth_tex.get(), nullptr));
-        // The resolved (single-sample) colour: what Ocean::draw's fragment shader samples. Its alpha is
-        // the reflection's own silhouette (see ocean_shaders.h's reflect_uv and Ocean::draw's comment).
+        WGPUTextureViewDescriptor vd = WGPU_TEXTURE_VIEW_DESCRIPTOR_INIT;
+        vd.aspect = WGPUTextureAspect_DepthOnly;
+        reflect_depth_only_view.reset(wgpuTextureCreateView(reflect_depth_tex.get(), &vd));
+        // The resolved (single-sample) colour: what Ocean::draw's fragment shader samples, with the depth. Its
+        // alpha is the reflection's own silhouette (see ocean_shaders.h's mirrored_model).
         d.sampleCount = 1;
         d.usage = WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_TextureBinding;
         d.label = sv("adacpp.reflect_resolve");
@@ -1985,7 +2001,7 @@ struct Renderer::Impl {
     }
 
     void rebuild_structure() {
-        footprint_dirty = true;
+        footprint_dirty = water_shadow_dirty = true;
         order.clear();
         uint32_t seg_total = 0, vis_total = 0;
         uint64_t tris_total = 0;
@@ -2162,7 +2178,7 @@ struct Renderer::Impl {
     }
 
     void upload_instances() {
-        footprint_dirty = true;
+        footprint_dirty = water_shadow_dirty = true;
         constexpr size_t words = kInstanceBytes / 4;
         if (instances_all_dirty) {
             upload_scratch.resize(order.size() * words);
@@ -2327,6 +2343,7 @@ struct Renderer::Impl {
     }
 
     void upload_segstate() {
+        footprint_dirty = water_shadow_dirty = true; // a segment may have been hidden or shown
         if (segstate_all_dirty) {
             upload_scratch.clear();
             for (Instance *inst : order)
@@ -2553,13 +2570,55 @@ struct Renderer::Impl {
         v.middle = {0.5f * (b[0] + b[3]), 0.5f * (b[1] + b[4])};
         v.seabed_z = fx::ocean_seabed_z(ocean_sys->desc(), b);
         v.cut = ocean_cut();
+        v.box = b;
+        if (tri_inst_count == 0)
+            v.box = {1, 1, 1, 0, 0, 0};
+        fit_water_shadow(v);
         return v;
+    }
+
+    // The sun's orthographic view that just holds the whole model, wherever the camera is: what lies in the
+    // model's shadow projects into it at any height of the sun. Not reversed, like the cascades below.
+    void fit_water_shadow(detail::OceanView &v) const {
+        const auto sun = fx::ocean_sun_direction(appearance.sun_elevation, appearance.sun_azimuth);
+        v.shadow = ocean_sys->desc().shadows && appearance.shadows && tri_inst_count > 0 && sun[2] > 0.0f;
+        if (!v.shadow)
+            return;
+        const float flat = std::hypot(sun[0], sun[1]);
+        const std::array<float, 3> right =
+            flat > 1e-4f ? std::array<float, 3>{-sun[1] / flat, sun[0] / flat, 0.0f} : std::array<float, 3>{1, 0, 0};
+        const std::array<float, 3> up{sun[1] * right[2] - sun[2] * right[1], sun[2] * right[0] - sun[0] * right[2],
+                                      sun[0] * right[1] - sun[1] * right[0]};
+        const std::array<float, 3> axes[3] = {right, up, {-sun[0], -sun[1], -sun[2]}};
+        float lo[3], hi[3];
+        for (int k = 0; k < 3; ++k) {
+            lo[k] = hi[k] = 0.0f;
+            for (int i = 0; i < 3; ++i) {
+                const float a = axes[k][i] * v.box[i], b = axes[k][i] * v.box[3 + i];
+                lo[k] += std::min(a, b);
+                hi[k] += std::max(a, b);
+            }
+        }
+        const float size = 1.04f * std::max({hi[0] - lo[0], hi[1] - lo[1], 0.1f});
+        const float depth = 1.02f * std::max(hi[2] - lo[2], 0.1f);
+        v.shadow_vp.fill(0.0f);
+        for (int k = 0; k < 3; ++k) {
+            const float scale = k < 2 ? 2.0f / size : 1.0f / depth;
+            for (int i = 0; i < 3; ++i)
+                v.shadow_vp[i * 4 + k] = axes[k][i] * scale;
+            v.shadow_vp[12 + k] = -0.5f * (lo[k] + hi[k]) * scale + (k < 2 ? 0.0f : 0.5f);
+        }
+        v.shadow_vp[15] = 1.0f;
+        v.shadow_size = size;
+        v.shadow_depth = depth;
+        v.shadow_strength = appearance.overcast ? 0.45f : 1.0f;
     }
 
     // The Frame uniform for `view_proj` into `buf`; returns the camera position in `cam`. `cap_plane`: the
     // section plane a cap pass works on, + 1. `pick`: for the pick pass, whose 1 x 1 target is one pixel of
     // the image, so a pixel is the whole of clip space there.
-    void write_frame(WGPUBuffer buf, const Mat4 &view_proj, float cam[3], uint32_t cap_plane = 0, bool pick = false) {
+    void write_frame(WGPUBuffer buf, const Mat4 &view_proj, float cam[3], uint32_t cap_plane = 0, bool pick = false,
+                     const float *floor_z = nullptr) {
         float fwd[3];
         for (int i = 0; i < 3; ++i) {
             cam[i] = -(view[i * 4 + 0] * view[12] + view[i * 4 + 1] * view[13] + view[i * 4 + 2] * view[14]);
@@ -2615,6 +2674,9 @@ struct Renderer::Impl {
         // `appearance2`, appended after `sun_color_overcast` for the same reason `appearance` itself is
         // appended after `lights` -- see shaders.h's Frame struct comment.
         frame[216] = appearance.orange_peel_strength;
+        // The reflection pass draws nothing below this height (shaders.h's cut()).
+        frame[217] = floor_z ? 1.0f : 0.0f;
+        frame[218] = floor_z ? *floor_z : 0.0f;
         wgpuQueueWriteBuffer(queue, buf, 0, frame, sizeof(frame));
     }
 
@@ -3003,20 +3065,19 @@ struct Renderer::Impl {
     // The ocean's planar reflection pass's own render pass: always clears and resolves (it is drawn once,
     // fresh, before the main pass each frame), into reflect_msaa_view/reflect_depth_view, resolving colour
     // into reflect_resolve_view -- alpha 0, so wherever nothing is drawn, Ocean::draw's shader falls back
-    // to its sky/IBL reflection (see ocean_shaders.h's reflect_uv comment). Group 2 (environment) is set
-    // once here, same as begin_pass(), since the opaque pipelines this pass reuses read it too.
+    // to its sky/IBL reflection (see ocean_shaders.h's mirrored_model). The depth is kept, it reads that too. Group 2
+    // (environment) is set once here, same as begin_pass(), since the opaque pipelines this pass reuses read it too.
     WGPURenderPassEncoder begin_reflection_pass(WGPUCommandEncoder enc) {
         WGPURenderPassColorAttachment ca = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
         ca.view = reflect_msaa_view.get();
         ca.resolveTarget = reflect_resolve_view.get();
         ca.loadOp = WGPULoadOp_Clear;
         ca.storeOp = WGPUStoreOp_Discard;
-        const auto cv = clear_value();
-        ca.clearValue = {cv[0], cv[1], cv[2], 0.0};
+        ca.clearValue = {0.0, 0.0, 0.0, 0.0};
         WGPURenderPassDepthStencilAttachment da = WGPU_RENDER_PASS_DEPTH_STENCIL_ATTACHMENT_INIT;
         da.view = reflect_depth_view.get();
         da.depthLoadOp = WGPULoadOp_Clear;
-        da.depthStoreOp = WGPUStoreOp_Discard;
+        da.depthStoreOp = WGPUStoreOp_Store;
         da.depthClearValue = kDepthClear;
         if (has_stencil()) {
             da.stencilLoadOp = WGPULoadOp_Clear;
@@ -3034,24 +3095,24 @@ struct Renderer::Impl {
         return pass;
     }
 
-    // How much smaller than the main target the reflection is drawn at (0 = off): the quality tiers the
-    // work package asks for (low: off; high: half resolution), further gated by OceanDesc::reflections.
+    // How much smaller than the main target the reflection is drawn at (0 = off): the waves break it up and
+    // blur it, so a quarter will do at Low.
     static float reflection_scale_for(const OceanDesc &d) {
-        if (!d.reflections || d.quality != OceanQuality::High)
+        if (!d.reflections)
             return 0.0f;
-        return 0.5f;
+        return d.quality == OceanQuality::High ? 0.5f : 0.25f;
     }
 
     // Renders the opaque scene mirrored about the still-water plane (z = level_z) into a reduced-
     // resolution offscreen target, for Ocean::draw to sample as a planar reflection: the SAME opaque
     // pipelines the main pass uses (MainPipe::TriDouble*, forced regardless of an instance's own cull
-    // flag -- see Drawer::opaque_tris_reflected's comment), a clip plane at the water level (the renderer's
-    // existing section-plane mechanism, see renderer.h's set_clip_planes) so submerged geometry does not
-    // reflect, and this pass's OWN cull + compacted-visible-cluster pass (never the main camera's -- see
-    // Instance::refl_vis_draw_base's comment), so it works the same way whichever of encode_cpu_culled /
-    // encode_gpu_culled the main camera's own pass takes this frame. Returns `{}` (OceanReflection's own
-    // "off" value) when the ocean is off, OceanDesc::reflections is off, the quality tier has no
-    // reflection, or there is nothing to reflect (no opaque triangle instances at all).
+    // flag -- see Drawer::opaque_tris_reflected's comment), a limit at the water level (write_frame's `floor_z`,
+    // for every instance, not only those the section planes cut; as low as the wave troughs go, or the
+    // reflection would end short of a member standing in one) so submerged geometry does not reflect, and this pass's
+    // OWN cull + compacted-visible-cluster pass (never the main camera's -- see Instance::refl_vis_draw_base's
+    // comment), so it works the same way whichever of encode_cpu_culled / encode_gpu_culled the main camera's own pass
+    // takes this frame. Returns `{}` (OceanReflection's own "off" value) when the ocean is off, OceanDesc::reflections
+    // is off, or there is nothing to reflect (no opaque triangle instances at all).
     detail::OceanReflection encode_reflection_pass(WGPUCommandEncoder enc) {
         if (!ocean_sys->enabled() || tri_inst_count == 0)
             return {};
@@ -3072,19 +3133,14 @@ struct Renderer::Impl {
         const Mat4 reflect_view = mul(view, mirror);
         const Mat4 reflect_vp = mul(webgpu_proj(), reflect_view);
 
-        // write_frame() reads `view` (for cam_pos / fwd) and `clip_planes` as members, not parameters:
-        // borrow them for one call, under the mirrored camera and with an extra plane keeping only
-        // z >= level_z (dot((0,0,1), p) - level_z >= 0), then put them straight back -- the main pass
-        // right after this must see the real camera and the user's own section planes alone.
+        // write_frame() reads `view` (for cam_pos / fwd) as a member, not a parameter: borrow it for one call,
+        // then put it straight back -- the main pass right after this must see the real camera.
         const Mat4 saved_view = view;
-        const size_t base_clip = clip_planes.size();
-        if (base_clip / 4 < kMaxClipPlanes)
-            clip_planes.insert(clip_planes.end(), {0.0f, 0.0f, 1.0f, -level_z});
         view = reflect_view;
         float reflect_cam[3];
-        write_frame(reflect_frame_buf.get(), reflect_vp, reflect_cam);
+        const float floor_z = level_z - wave_reach(ocean_sys->desc());
+        write_frame(reflect_frame_buf.get(), reflect_vp, reflect_cam, 0, false, &floor_z);
         view = saved_view;
-        clip_planes.resize(base_clip);
 
         // This pass's own cull, into its own parallel storage (never the main camera's -- see cull()'s own
         // comment): opaque triangle instances only (no lines/points/transparent/onTop/caps -- see
@@ -3115,7 +3171,13 @@ struct Renderer::Impl {
         d.opaque_tris_reflected();
         end_pass(pass);
 
-        return detail::OceanReflection{reflect_resolve_view.get(), reflect_vp};
+        return detail::OceanReflection{reflect_resolve_view.get(), reflect_depth_only_view.get()};
+    }
+
+    // About how far below the still level the wave troughs go (metres), from the significant heights of a fully
+    // developed wind sea and of the swell.
+    static float wave_reach(const OceanDesc &d) {
+        return std::clamp(0.7f * std::hypot(0.022f * d.wind_speed * d.wind_speed, d.swell_hs), 0.2f, 5.0f);
     }
 
     // Sun shadows (effects.h AppearanceDesc::shadows): kShadowCascades cascaded shadow maps, cast once per
@@ -3345,6 +3407,74 @@ struct Renderer::Impl {
         wgpuQueueWriteBuffer(queue, shadow_sample_buf.get(), 0, su, sizeof(su));
     }
 
+    // The model as the sun sees it, into the ocean's own shadow map (OceanView::shadow_vp). Every caster, in the
+    // main view or not; only when the model or the sun has moved.
+    void encode_water_shadow(WGPUCommandEncoder enc, const detail::OceanView &v) {
+        if (!v.shadow || (!water_shadow_dirty && v.shadow_vp == water_shadow_vp))
+            return;
+        water_shadow_dirty = false;
+        water_shadow_vp = v.shadow_vp;
+        if (!water_shadow_frame_buf)
+            water_shadow_frame_buf =
+                make_buffer(kFrameBytes, WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst, "adacpp.ocean_shadow_u");
+        float frame[kFrameBytes / 4] = {};
+        std::memcpy(frame, v.shadow_vp.data(), 64);
+        wgpuQueueWriteBuffer(queue, water_shadow_frame_buf.get(), 0, frame, sizeof(frame));
+
+        // The shadow pass's own scratch: each is done with it once its draws are encoded.
+        if (visible_shadow.size() < visible.size())
+            visible_shadow.resize(visible.size());
+        const float unused[3] = {0, 0, 0}; // an orthographic view culls no back faces
+        const bool saved_ortho = ortho;
+        ortho = true;
+        uint32_t vis_cursor = 0;
+        RenderStats dummy_st{};
+        for (uint32_t i = 0; i < tri_inst_count; ++i) {
+            Instance *inst = order[i];
+            inst->shadow_vis_count = 0;
+            if (!(inst->desc.flags & (kHidden | kTransparent | kOnTop)))
+                cull(*inst, v.shadow_vp, unused, vis_cursor, dummy_st, visible_shadow, inst->shadow_vis_draw_base,
+                     inst->shadow_vis_count);
+        }
+        ortho = saved_ortho;
+        const bool rebind =
+            grow_buffer(visible_water_shadow_buf, visible_cap_water_shadow, visible_shadow.size() * 4,
+                        WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst, "adacpp.visible_water_shadow");
+        if (vis_cursor > 0)
+            wgpuQueueWriteBuffer(queue, visible_water_shadow_buf.get(), 0, visible_shadow.data(),
+                                 size_t(vis_cursor) * 8);
+        if (rebind || !water_shadow_frame_bind)
+            water_shadow_frame_bind =
+                make_frame_bind(water_shadow_frame_buf.get(), visible_water_shadow_buf.get(), "adacpp.ocean_shadow");
+
+        WGPURenderPassDepthStencilAttachment da = WGPU_RENDER_PASS_DEPTH_STENCIL_ATTACHMENT_INIT;
+        da.view = ocean_sys->shadow_target();
+        da.depthLoadOp = WGPULoadOp_Clear;
+        da.depthStoreOp = WGPUStoreOp_Store;
+        da.depthClearValue = 1.0f;
+        WGPURenderPassDescriptor rp = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
+        rp.label = sv("adacpp.ocean_shadow");
+        rp.colorAttachmentCount = 0;
+        rp.depthStencilAttachment = &da;
+        WGPURenderPassEncoder pass = wgpuCommandEncoderBeginRenderPass(enc, &rp);
+        wgpuRenderPassEncoderSetPipeline(pass, cache->get_shadow_cast());
+        wgpuRenderPassEncoderSetBindGroup(pass, 0, water_shadow_frame_bind.get(), 0, nullptr);
+        draw_shadow_casters(pass);
+        end_pass(pass);
+    }
+
+    // What the last cull into shadow_vis_* left, with the pipeline and bind group 0 set.
+    void draw_shadow_casters(WGPURenderPassEncoder pass) {
+        for (uint32_t i = 0; i < tri_inst_count; ++i) {
+            Instance *inst = order[i];
+            if (inst->shadow_vis_count == 0)
+                continue;
+            wgpuRenderPassEncoderSetBindGroup(pass, 1, geometry(inst->geometry).bind.get(), 0, nullptr);
+            wgpuRenderPassEncoderDraw(pass, inst->shadow_vis_count * kClusterMaxTriangles * 3, 1,
+                                      inst->shadow_vis_draw_base * kClusterMaxTriangles * 3, 0);
+        }
+    }
+
     // What stands on or goes through the seabed, for the hollows the ocean draws around it: the model's slice
     // there, seen from straight above, into the ocean's own target. A wall that stands upright covers nothing
     // from above, so it is drawn leaning a couple of texels to each of the four sides. Only when the model or
@@ -3387,7 +3517,6 @@ struct Renderer::Impl {
             wgpuQueueWriteBuffer(queue, foot_frame_bufs[k].get(), 0, frame, sizeof(frame));
         }
 
-        // The shadow pass's own scratch: each is done with it once its draws are encoded.
         if (visible_shadow.size() < visible.size())
             visible_shadow.resize(visible.size());
         const Mat4 all = slice(0.5f * size + lean * (kAbove + kBelow), 0, 0);
@@ -3425,14 +3554,7 @@ struct Renderer::Impl {
                 foot_frame_binds[k] =
                     make_frame_bind(foot_frame_bufs[k].get(), visible_foot_buf.get(), "adacpp.ocean_foot_frame");
             wgpuRenderPassEncoderSetBindGroup(pass, 0, foot_frame_binds[k].get(), 0, nullptr);
-            for (uint32_t i = 0; i < tri_inst_count; ++i) {
-                Instance *inst = order[i];
-                if (inst->shadow_vis_count == 0)
-                    continue;
-                wgpuRenderPassEncoderSetBindGroup(pass, 1, geometry(inst->geometry).bind.get(), 0, nullptr);
-                wgpuRenderPassEncoderDraw(pass, inst->shadow_vis_count * kClusterMaxTriangles * 3, 1,
-                                          inst->shadow_vis_draw_base * kClusterMaxTriangles * 3, 0);
-            }
+            draw_shadow_casters(pass);
         }
         end_pass(pass);
         ocean_sys->encode_footprint(enc, cx - 0.5f * size, cy - 0.5f * size, size);
@@ -3996,6 +4118,7 @@ struct Renderer::Impl {
             const detail::OceanView ov = ocean_view(cam);
             ocean_sys->simulate(enc, time, ov, appearance.sun_elevation, appearance.sun_azimuth);
             encode_ocean_footprint(enc, ov.seabed_z);
+            encode_water_shadow(enc, ov);
         }
         encode_shadow_pass(enc, view_proj);
         const detail::OceanReflection reflection = encode_reflection_pass(enc);

@@ -13,19 +13,17 @@
 
 namespace adacpp::render::detail {
 
-// A planar reflection of the opaque scene, already rendered by Renderer::Impl's own reflection pass (a
-// mirrored camera, a reduced-resolution offscreen target, the SAME opaque pipelines the main pass uses --
-// see renderer.cpp's encode_reflection_pass) into `color_view`; nullptr when it is off (OceanDesc::
-// reflections, or OceanQuality::Low) or not built yet, in which case Ocean::draw falls back to its sky/IBL
-// reflection alone. `view_proj` is the mirrored camera's view-projection, the SAME convention as
-// Renderer::Impl::webgpu_view_proj() -- used to re-project each water fragment's world position into
-// `color_view`'s screen space (perturbed by the wave normal for the rippled look). The reflection pass
-// clears to alpha 0 and draws opaque geometry at alpha 1 (its existing opaque pipelines' own, unchanged,
-// output): that alpha IS the reflection's silhouette, read back in the shader to blend towards the sky/IBL
-// reflection outside it, with no separate depth read needed.
+// A planar reflection of the opaque scene, already rendered by Renderer::Impl's own reflection pass (the
+// model mirrored in the still water, a reduced-resolution offscreen target, the SAME opaque pipelines the
+// main pass uses -- see renderer.cpp's encode_reflection_pass) into `color` and the multisampled `depth`;
+// both nullptr when it is off (OceanDesc::reflections) or not built yet, in which case Ocean::draw falls back
+// to its sky/IBL reflection alone. The pass clears to transparent black and draws opaque geometry at alpha 1
+// (its existing opaque pipelines' own, unchanged, output): that alpha IS the reflection's silhouette, read
+// back in the shader to blend towards the sky/IBL reflection outside it. The depth tells the shader how far
+// from the water the mirrored steel is, so how much the waves pull its image about.
 struct OceanReflection {
-    WGPUTextureView color_view = nullptr;
-    std::array<float, 16> view_proj{};
+    WGPUTextureView color = nullptr;
+    WGPUTextureView depth = nullptr;
 };
 
 // The opaque scene already drawn this frame, for the water to look through: `color` resolved to one sample,
@@ -50,6 +48,13 @@ struct OceanView {
     std::array<float, 2> middle{}; // the model's, world xy
     float seabed_z = 0.0f;         // fx::ocean_seabed_z()
     std::array<float, 4> cut{};    // fx::ocean_cut_plane()
+    std::array<float, 6> box{};    // the model's bounds, min xyz and max xyz; min x > max x = there is no model
+    // The model's shadow (shadow_target()): the sun's own orthographic view of the whole model, near side at 0.
+    bool shadow = false;
+    std::array<float, 16> shadow_vp{};
+    float shadow_strength = 1.0f; // how much of the sunlight it takes away (less under an overcast sky)
+    float shadow_size = 1.0f;     // metres across the square map
+    float shadow_depth = 1.0f;    // metres from its near side to its far side
 };
 
 class Ocean {
@@ -88,6 +93,11 @@ public:
     static constexpr uint32_t kFootprintSize = 512;
     WGPUTextureView footprint_target() const;
     void encode_footprint(WGPUCommandEncoder enc, float min_x, float min_y, float size);
+
+    // The sun's view of the model (a kShadowSize square of 32-bit float depth, 1 = nothing there), for its shadow
+    // on the water, in it and on the seabed: the caller draws it with OceanView::shadow_vp. Kept between frames.
+    static constexpr uint32_t kShadowSize = 2048;
+    WGPUTextureView shadow_target() const;
 
     // The seabed (and the ground, where the cutaway opens it), into the pass that draws the opaque model, after
     // it: it writes depth like the rest of that model. Sets bind groups 0 to 2 and leaves 3 alone. Does nothing

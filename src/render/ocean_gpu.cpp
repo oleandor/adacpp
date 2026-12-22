@@ -153,8 +153,7 @@ Mesh grid_mesh(WGPUDevice device, WGPUQueue queue, uint32_t spokes, uint32_t rin
 
 constexpr uint32_t kFoamSize = 512;
 constexpr uint32_t kFootMaskSize = 256;
-constexpr uint32_t kOceanBytes = 320;  // OceanU
-constexpr uint32_t kSceneBytes = 64;   // SceneU
+constexpr uint32_t kOceanBytes = 432;  // OceanU
 constexpr float kGridRadius = 3000.0f; // metres, at least; independent of OceanDesc::patch_size (which only
                                        // sets the simulated tile's repeat distance, not how far it is drawn)
 
@@ -212,6 +211,9 @@ struct Ocean::Impl {
     // The footprint on the seabed (see encode_footprint()).
     TextureRef foot_slice_tex, foot_tex;
     TextureViewRef foot_slice_view, foot_view;
+    TextureRef shadow_tex; // the sun's view of the model (Ocean::shadow_target)
+    TextureViewRef shadow_view;
+    SamplerRef shadow_sampler;
     BufferRef foot_uniform;
     ComputePipelineRef foot_pl;
     BindGroupRef foot_bind;
@@ -226,16 +228,14 @@ struct Ocean::Impl {
 
     // The scene the water reflects and looks through (group 3, the ocean's own -- see ocean_gpu.h's
     // OceanReflection / OceanScene and the draw() doc comment). For the reflection `scene_bind` holds the
-    // real colour view once Renderer::Impl has one, or `reflect_dummy_view` (a 1x1 transparent black
-    // texture, built once) while it is off/not ready, so the pipeline always has something valid there and
-    // the shader's own alpha-as-silhouette test (reflect_dummy's alpha = 0) falls back to the sky/IBL term
-    // with no separate "is this on" branch needed. Rebuilt only when a bound view changes (resize, or the
+    // real colour and depth once Renderer::Impl has them, or 1x1 stand-ins (built once) while it is off or not
+    // ready, so the pipeline always has something valid there; the shader takes a 1x1 depth for "off" and
+    // falls back to the sky/IBL term. Rebuilt only when a bound view changes (resize, or the
     // reflection switching on/off).
     BindGroupLayoutRef scene_layout;
     SamplerRef clamp_sampler; // clamp-to-edge: no wrap bleed at the targets' screen edges
-    BufferRef scene_uniform;  // SceneU
-    TextureRef reflect_dummy_tex;
-    TextureViewRef reflect_dummy_view;
+    TextureRef reflect_dummy_tex, reflect_dummy_depth_tex;
+    TextureViewRef reflect_dummy_view, reflect_dummy_depth_view;
     BindGroupRef scene_bind;
     WGPUTextureView reflect_bound_view = nullptr;
     uint64_t scene_bound_generation = 0;
@@ -292,15 +292,23 @@ struct Ocean::Impl {
         WGPUExtent3D size = {1, 1, 1};
         wgpuQueueWriteTexture(queue, &dst, zero, sizeof(zero), &layout, &size);
 
-        scene_uniform =
-            make_buffer(device, kSceneBytes, WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst, "adacpp.ocean_scene_u");
+        WGPUTextureDescriptor dd = WGPU_TEXTURE_DESCRIPTOR_INIT; // never written: all 0, nothing there
+        dd.label = sv("adacpp.ocean_reflect_dummy_depth");
+        dd.size = {1, 1, 1};
+        dd.format = WGPUTextureFormat_Depth32Float;
+        dd.sampleCount = 4;
+        dd.usage = WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_TextureBinding;
+        reflect_dummy_depth_tex.reset(wgpuDeviceCreateTexture(device, &dd));
+        reflect_dummy_depth_view.reset(wgpuTextureCreateView(reflect_dummy_depth_tex.get(), nullptr));
 
         WGPUBindGroupLayoutEntry e[5] = {};
         for (auto &x : e)
             x = WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
         e[0].binding = 0;
         e[0].visibility = WGPUShaderStage_Fragment;
-        e[0].buffer.type = WGPUBufferBindingType_Uniform;
+        e[0].texture.sampleType = WGPUTextureSampleType_Depth;
+        e[0].texture.viewDimension = WGPUTextureViewDimension_2D;
+        e[0].texture.multisampled = true;
         e[1].binding = 1;
         e[1].visibility = WGPUShaderStage_Fragment;
         e[1].texture.sampleType = WGPUTextureSampleType_Float;
@@ -325,18 +333,14 @@ struct Ocean::Impl {
     }
 
     void write_scene(const OceanScene &scene, const OceanReflection &reflection) {
-        float f[kSceneBytes / 4] = {};
-        std::copy(reflection.view_proj.begin(), reflection.view_proj.end(), f);
-        wgpuQueueWriteBuffer(queue, scene_uniform.get(), 0, f, sizeof(f));
-
-        const bool reflect = desc.reflections && reflection.color_view != nullptr;
-        WGPUTextureView view = reflect ? reflection.color_view : reflect_dummy_view.get();
+        const bool reflect = desc.reflections && reflection.color != nullptr && reflection.depth != nullptr;
+        WGPUTextureView view = reflect ? reflection.color : reflect_dummy_view.get();
         if (scene_bind && view == reflect_bound_view && scene.generation == scene_bound_generation)
             return;
         scene_bind =
             make_bind(device, scene_layout.get(),
-                      {buffer_entry(0, scene_uniform.get()), view_entry(1, view), sampler_entry(2, clamp_sampler.get()),
-                       view_entry(3, scene.color), view_entry(4, scene.depth)},
+                      {view_entry(0, reflect ? reflection.depth : reflect_dummy_depth_view.get()), view_entry(1, view),
+                       sampler_entry(2, clamp_sampler.get()), view_entry(3, scene.color), view_entry(4, scene.depth)},
                       "adacpp.ocean_scene_bind");
         reflect_bound_view = view;
         scene_bound_generation = scene.generation;
@@ -413,8 +417,23 @@ struct Ocean::Impl {
             "adacpp.ocean_foot_bind");
     }
 
+    void build_shadow() {
+        shadow_tex =
+            make_texture(device, Ocean::kShadowSize, Ocean::kShadowSize, 1, WGPUTextureFormat_Depth32Float,
+                         WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_TextureBinding, "adacpp.ocean_shadow");
+        shadow_view.reset(wgpuTextureCreateView(shadow_tex.get(), nullptr));
+        WGPUSamplerDescriptor sd = WGPU_SAMPLER_DESCRIPTOR_INIT;
+        sd.label = sv("adacpp.ocean_shadow_sampler");
+        sd.addressModeU = WGPUAddressMode_ClampToEdge;
+        sd.addressModeV = WGPUAddressMode_ClampToEdge;
+        sd.magFilter = WGPUFilterMode_Linear;
+        sd.minFilter = WGPUFilterMode_Linear;
+        sd.compare = WGPUCompareFunction_LessEqual;
+        shadow_sampler.reset(wgpuDeviceCreateSampler(device, &sd));
+    }
+
     void build_ocean_layout() {
-        WGPUBindGroupLayoutEntry e[7] = {};
+        WGPUBindGroupLayoutEntry e[9] = {};
         for (auto &x : e)
             x = WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
         e[0].binding = 0;
@@ -437,9 +456,16 @@ struct Ocean::Impl {
         e[6].visibility = WGPUShaderStage_Fragment;
         e[6].texture.sampleType = WGPUTextureSampleType_Float;
         e[6].texture.viewDimension = WGPUTextureViewDimension_2D;
+        e[7].binding = 7;
+        e[7].visibility = WGPUShaderStage_Fragment;
+        e[7].texture.sampleType = WGPUTextureSampleType_Depth;
+        e[7].texture.viewDimension = WGPUTextureViewDimension_2D;
+        e[8].binding = 8;
+        e[8].visibility = WGPUShaderStage_Fragment;
+        e[8].sampler.type = WGPUSamplerBindingType_Comparison;
         WGPUBindGroupLayoutDescriptor ld = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
         ld.label = sv("adacpp.ocean_layout");
-        ld.entryCount = 7;
+        ld.entryCount = 9;
         ld.entries = e;
         ocean_layout.reset(wgpuDeviceCreateBindGroupLayout(device, &ld));
 
@@ -616,12 +642,15 @@ struct Ocean::Impl {
                      "adacpp.ocean_cols_bind");
 
         mesh = grid_mesh(device, queue, tier.spokes, tier.rings);
+        if (!shadow_tex)
+            build_shadow();
 
         ocean_bind = make_bind(device, ocean_layout.get(),
                                {buffer_entry(0, ocean_uniform.get()), view_entry(1, disp_sampled.get()),
                                 view_entry(2, deriv_sampled.get()), view_entry(3, mom_sampled.get()),
                                 view_entry(4, foam_sampled_view.get()), sampler_entry(5, sim_sampler.get()),
-                                view_entry(6, foot_view.get())},
+                                view_entry(6, foot_view.get()), view_entry(7, shadow_view.get()),
+                                sampler_entry(8, shadow_sampler.get())},
                                "adacpp.ocean_bind");
 
         built_quality = desc.quality;
@@ -749,6 +778,13 @@ struct Ocean::Impl {
         std::copy(view.forward.begin(), view.forward.end(), f + 60);
         f[63] = view.ortho ? 1.0f : 0.0f;
         std::copy(view.clip_to_rel.begin(), view.clip_to_rel.end(), f + 64);
+        std::copy(view.shadow_vp.begin(), view.shadow_vp.end(), f + 80);
+        f[96] = view.shadow ? 1.0f : 0.0f;
+        f[97] = view.shadow_strength;
+        f[98] = 1.0f / view.shadow_size;
+        f[99] = 1.0f / view.shadow_depth;
+        std::copy(view.box.begin(), view.box.begin() + 3, f + 100);
+        std::copy(view.box.begin() + 3, view.box.end(), f + 104);
         wgpuQueueWriteBuffer(queue, ocean_uniform.get(), 0, f, sizeof(f));
     }
 
@@ -883,6 +919,10 @@ void Ocean::simulate(WGPUCommandEncoder enc, double time, const OceanView &view,
 
 WGPUTextureView Ocean::footprint_target() const {
     return impl_->foot_slice_view.get();
+}
+
+WGPUTextureView Ocean::shadow_target() const {
+    return impl_->shadow_view.get();
 }
 
 void Ocean::encode_footprint(WGPUCommandEncoder enc, float min_x, float min_y, float size) {

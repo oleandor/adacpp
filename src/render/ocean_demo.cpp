@@ -222,6 +222,13 @@ int main(int argc, char **argv) {
     const Vec side{6.0f, -52.0f, -9.0f}, side_at{0.0f, 0.0f, -13.0f};
     const Vec top{28.0f, -42.0f, 30.0f}, top_at{0.0f, 0.0f, -11.0f};
     const Vec diver{17.0f, -24.0f, -7.0f}, diver_at{0.0f, 0.0f, -13.0f};
+    // Onto the platform's shadow on the water, and level at it for its reflection.
+    const Vec lee{10.0f, -62.0f, 36.0f}, lee_at{-9.0f, -9.0f, 0.0f};
+    const Vec level{26.0f, -62.0f, 6.0f}, level_at{0.0f, 0.0f, 3.0f};
+    auto calm = [](OceanDesc &o) {
+        o.wind_speed = 3.0f;
+        o.swell_hs = 0.2f;
+    };
     auto cut = [](OceanDesc &o) { o.cutaway = true; };
     const View views[] = {
         {"off-boat", boat, boat_at, 50, [](OceanDesc &o) { o.enabled = false; }},
@@ -254,6 +261,12 @@ int main(int argc, char **argv) {
         {"diver", diver, diver_at, 60, {}},
         {"diver-up", diver, {6.0f, -6.0f, 1.0f}, 60, {}},
         {"diver-nobed", diver, diver_at, 60, [](OceanDesc &o) { o.seabed = false; }},
+        {"shadow", lee, lee_at, 50, {}},
+        {"shadow-off", lee, lee_at, 50, [](OceanDesc &o) { o.shadows = false; }},
+        {"mirror-calm", level, level_at, 50, calm},
+        {"mirror", level, level_at, 50, {}},
+        {"mirror-high", level, level_at, 50, [](OceanDesc &o) { o.quality = OceanQuality::High; }},
+        {"mirror-off", level, level_at, 50, [](OceanDesc &o) { o.reflections = false; }},
         {"boat-nobed", boat, boat_at, 50, [](OceanDesc &o) { o.seabed = false; }},
     };
     try {

@@ -55,7 +55,8 @@ struct Frame {
     sun_color_overcast: vec4<f32>,
     // Appended after `sun_color_overcast` for the same reason `appearance` is appended after `lights` (see
     // above): x = AppearanceDesc::orange_peel_strength (the global amount; a SteelMaterial's own
-    // `orange_peel` multiplies it, see materials[] below), y/z/w unused.
+    // `orange_peel` multiplies it, see materials[] below); y = 1 in the ocean's reflection
+    // pass, which draws nothing below the height z; w unused.
     appearance2: vec4<f32>,
 };
 
@@ -814,6 +815,9 @@ struct PickOut {
 
 // Whether the section planes cut a fragment away (three.js' clippingPlanes, union: any plane cuts).
 fn cut(flags: u32, world: vec3<f32>) -> bool {
+    if (frame.appearance2.y > 0.5 && world.z < frame.appearance2.z) {
+        return true; // the sea's reflection pass: what is under the water does not reflect, whatever its flags
+    }
     if ((flags & FLAG_CLIPPED) == 0u) {
         return false;
     }
@@ -918,8 +922,8 @@ fn env_uv(d: vec3<f32>) -> vec2<f32> {
 }
 
 // Sun shadows (effects.h AppearanceDesc::shadows): up to 3 cascaded shadow maps, nearest first, cast by
-// Renderer::Impl::encode_shadow_pass (vs_shadow above) and sampled only here -- never by the ocean surface
-// or the reflection pass (effects.h's own note on why). Each cascade's own orthographic projection (not
+// Renderer::Impl::encode_shadow_pass (vs_shadow above) and sampled only here -- the water has a map of its
+// own (effects.h's OceanDesc::shadows). Each cascade's own orthographic projection (not
 // reversed-Z: a plain 0 = near, 1 = far depth, `LessEqual` comparison, so "not farther than what is stored"
 // reads as lit) -- a convention kept apart from the main renderer's reversed-Z on purpose, so the bias math
 // below never has to remember which renderer's convention it is in.
