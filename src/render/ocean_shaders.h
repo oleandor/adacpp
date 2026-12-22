@@ -627,67 +627,71 @@ fn see_through(frag: vec4<f32>, s: vec3<f32>, dir: vec3<f32>, sl: vec2<f32>, bod
   let size = vec2<f32>(textureDimensions(scene_depth));
   let uv0 = frag.xy / size;
   // Straight on, to know how much water there is to bend the ray in.
-  var far0 = FAR;
-  for (var k = 0; k < 4; k++) {
-    let d = textureLoad(scene_depth, vec2<i32>(frag.xy), k);
-    if (d > 0.0 && d <= frag.z) { far0 = min(far0, dot(rel_at(uv0, d) - s, dir)); }
-  }
+  var at = FAR;
+  let d0 = textureLoad(scene_depth, vec2<i32>(frag.xy), 0);
+  if (d0 > 0.0 && d0 <= frag.z) { at = dot(rel_at(uv0, d0) - s, dir); }
   // Twice: what the bent ray finds may be nearer than what is straight behind, and then bends it less (or a
-  // leg spreads sideways into the water next to it where it goes through the surface).
+  // leg spreads sideways into the water next to it where it goes through the surface). From 3 m on it is always
+  // bent the same: were it not, the outline of a member would be torn where the water behind it begins.
   var uv = uv0;
-  var at = far0;
+  var bend = 0.0; // the metres of water `uv` is bent for
   for (var i = 0; i < 2; i++) {
-    let bent = uv_of(s + dir * min(at, 12.0) + vec3<f32>(sl * 0.3 * clamp(at, 0.0, 8.0), 0.0));
-    if (any(bent <= vec2<f32>(0.0)) || any(bent >= vec2<f32>(1.0))) { uv = uv0; break; }
+    bend = clamp(at, 0.0, 3.0);
+    let bent = uv_of(s + vec3<f32>(sl * 0.5 * bend, 0.0));
+    if (any(bent <= vec2<f32>(0.0)) || any(bent >= vec2<f32>(1.0))) { uv = uv0; bend = 0.0; break; }
     uv = bent;
-    for (var k = 0; k < 4; k++) {
-      let d = textureLoad(scene_depth, vec2<i32>(uv * size), k);
-      if (d <= 0.0) { continue; }
-      let p = rel_at(uv, d) - s;
-      if (d > frag.z || p.z > 0.0) { uv = uv0; at = 0.0; break; }
-      at = min(at, length(p));
-    }
+    let d = textureLoad(scene_depth, vec2<i32>(uv * size), 0);
+    if (d <= 0.0) { continue; }
+    let p = rel_at(uv, d) - s;
+    if (d > frag.z || p.z > 0.0) { uv = uv0; bend = 0.0; break; }
+    at = min(at, length(p));
   }
+  // The four texels around it, filtered by hand: the scene copy is resolved, so one on the outline of something
+  // in front of the water holds that colour too, and is left out; and one on the outline of a member with
+  // nothing behind it holds the backdrop's, so it gives its share of the member but not its colour. What is much
+  // nearer than the ray was bent for does not belong here: it would be a dotted line beside its member.
+  let corner = uv * size - 0.5;
+  let base = vec2<i32>(floor(corner));
+  let last = vec2<i32>(size) - 1;
+  var q = array<vec2<i32>, 4>();
+  var d = array<f32, 4>();
+  var any_scene = false;
+  for (var j = 0; j < 4; j++) {
+    q[j] = clamp(base + vec2<i32>(j & 1, j >> 1u), vec2<i32>(0), last);
+    d[j] = textureLoad(scene_depth, q[j], 0);
+    any_scene = any_scene || (d[j] > 0.0 && d[j] <= frag.z);
+  }
+  if (!any_scene) { return body; }
   // The refracted ray goes down more steeply than the straight one the scene was drawn along: the water in
   // front of a point `drop` below the surface is shorter than the straight distance to it.
   let cosr = sqrt(1.0 - (1.0 - dir.z * dir.z) * WATER_ETA * WATER_ETA);
-  let xyi = vec2<i32>(uv * size);
-  var trans = vec3<f32>(0.0);
-  var veil = vec3<f32>(0.0);
-  var n = 0.0;
-  for (var k = 0; k < 4; k++) {
-    let d = textureLoad(scene_depth, xyi, k);
-    if (d > frag.z) { continue; }
-    n += 1.0;
-    if (d <= 0.0) { veil += vec3<f32>(1.0); continue; } // open water: the body colour alone
-    let p = rel_at(uv, d) - s;
-    let geo = length(p);
-    let drop = max(-p.z, 0.0);
-    let len = mix(geo, min(drop / cosr, geo), smoothstep(0.0, 0.5, drop));
-    let t = water_transmission(len, drop);
-    trans += t;
-    veil += vec3<f32>(1.0) - t;
-  }
-  if (n == 0.0) { return body; }
-  // The scene there, filtered by hand: the copy is resolved, so a texel on the outline of something in front
-  // of the water holds that colour too, and is left out.
-  let corner = uv * size - 0.5;
   let f = fract(corner);
-  var scene = vec3<f32>(0.0);
+  var scene = vec4<f32>(0.0);
+  var trans = vec3<f32>(0.0);
   var sum = 0.0;
   for (var j = 0; j < 4; j++) {
-    let o = vec2<i32>(j & 1, j >> 1u);
-    let q = clamp(vec2<i32>(floor(corner)) + o, vec2<i32>(0), vec2<i32>(size) - 1);
-    let w = mix(1.0 - f.x, f.x, f32(o.x)) * mix(1.0 - f.y, f.y, f32(o.y));
-    var clear = w > 0.004;
-    for (var k = 0; k < 4 && clear; k++) { clear = textureLoad(scene_depth, q, k) <= frag.z; }
-    if (clear) {
-      scene += w * from_target(textureLoad(scene_tex, q, 0).rgb);
-      sum += w;
+    var share = f32(d[j] > 0.0);
+    var clear = d[j] <= frag.z;
+    for (var k = 1; k < 4 && clear; k++) {
+      let dk = textureLoad(scene_depth, q[j], k);
+      clear = dk <= frag.z;
+      share += f32(dk > 0.0);
     }
+    if (!clear) { continue; }
+    let w = mix(1.0 - f.x, f.x, f32(j & 1)) * mix(1.0 - f.y, f.y, f32(j >> 1u)) + 1e-4;
+    if (d[j] <= 0.0) { sum += w; continue; }
+    let p = rel_at(uv, d[j]) - s;
+    let geo = length(p);
+    if (geo < 0.6 * bend) { continue; }
+    sum += w;
+    let drop = max(-p.z, 0.0);
+    let len = mix(geo, min(drop / cosr, geo), smoothstep(0.0, 0.5, drop));
+    trans += w * 0.25 * share * water_transmission(len, drop);
+    scene += w * select(0.01, 1.0, share == 4.0) * vec4<f32>(from_target(textureLoad(scene_tex, q[j], 0).rgb), 1.0);
   }
-  if (sum == 0.0) { return body; }
-  return (scene / sum * trans + body * veil) / n;
+  if (scene.w == 0.0) { return body; }
+  trans /= sum;
+  return scene.rgb / scene.w * trans + body * (1.0 - trans);
 }
 
 @fragment fn fs(in: VSOut, @builtin(front_facing) from_above: bool) -> @location(0) vec4<f32> {
@@ -802,41 +806,54 @@ struct FOut { @location(0) color: vec4<f32>, @builtin(frag_depth) depth: f32 };
   return o;
 }
 
-// The water's extinction (1/m): less for an eye in the water, which gets used to it -- with what is right for
-// one that looks in from outside, a diver's view shows little but fog.
+// The water's extinction (1/m) on the way to the eye, and for the daylight on the way down. Both less than what
+// is right for one that looks in from above: a diver's eye gets used to the water, or there is little but fog to
+// see; and an opened sea is there to show the steel and the seabed in it, so its light keeps more of its colours
+// and reaches further down.
 var<private> ext: vec3<f32>;
+var<private> ext_down: vec3<f32>;
 
-fn transmission(len: f32, drop: f32) -> vec3<f32> { return exp(-ext * (len + DOWN * max(drop, 0.0))); }
+fn transmission(len: f32, drop: f32) -> vec3<f32> { return exp(-ext * len - ext_down * max(drop, 0.0)); }
 
 // The light scattered towards the eye over `len` metres along `dir`, from `drop` metres under the surface on:
 // most of it from above, where the light comes from.
 fn scattered(body: vec3<f32>, drop: f32, dir: vec3<f32>, len: f32) -> vec3<f32> {
-  let k = 1.0 - DOWN * dir.z; // the way back to the eye, and the change in the daylight down to it
-  return body * exp(0.5 * dir.z) * transmission(0.0, drop) * (vec3<f32>(1.0) - exp(-ext * k * len)) / k;
+  let k = ext - ext_down * dir.z; // the way back to the eye, and the change in the daylight down to it
+  return body * exp(0.5 * dir.z) * transmission(0.0, drop) * (vec3<f32>(1.0) - exp(-k * len)) * ext / k;
 }
 
 // What a ray from `s` along `dir` meets of the drawn scene under water, as far as the scene copy shows it (a: 1
-// when it does): the members mirrored in the surface above them.
-fn mirrored_scene(s: vec3<f32>, dir: vec3<f32>, body: vec3<f32>, noise: f32) -> vec4<f32> {
+// when it does): the members mirrored in the surface above them. A step that ends behind something is halved down
+// to where the ray goes in; what it passes behind of is no hit.
+fn mirrored_scene(s: vec3<f32>, dir: vec3<f32>, body: vec3<f32>) -> vec4<f32> {
   let size = vec2<f32>(textureDimensions(scene_depth));
-  var t = 0.15 + 0.35 * noise;
-  var stride = 0.35;
-  for (var i = 0; i < 28; i++) {
+  var before = 0.0;
+  var t = 0.1;
+  var stride = 0.3;
+  var left = 5; // halvings
+  for (var i = 0; i < 34 && left > 0; i++) {
     let q = s + dir * t;
     let uv = uv_of(q);
     if (any(uv <= vec2<f32>(0.0)) || any(uv >= vec2<f32>(1.0)) || dot(q, U.fwd.xyz) <= 0.0) { break; }
     let xy = vec2<i32>(uv * size);
     let d = textureLoad(scene_depth, xy, 0);
-    if (d > 0.0) {
-      let behind = dot(q - rel_at(uv, d), U.fwd.xyz);
-      if (behind > 0.0 && behind < 1.0 + 1.5 * stride) {
+    var behind = -1.0;
+    if (d > 0.0) { behind = dot(q - rel_at(uv, d), U.fwd.xyz); }
+    if (behind > 0.0 && behind < 1.0 + 1.5 * stride) {
+      left -= 1;
+      if (left == 0) {
+        let there = 1.0 - smoothstep(0.35, 0.8, behind);
         let drop = max(U.center.z - F.cam_pos.z - q.z, 0.0);
         let c = from_target(textureLoad(scene_tex, xy, 0).rgb) * transmission(t, drop) + scattered(body, 0.0, dir, t);
-        return vec4<f32>(c, 1.0);
+        return vec4<f32>(c, there);
       }
+      stride = 0.5 * (t - before);
+      t -= stride;
+    } else {
+      before = t;
+      t += stride;
+      if (left == 5) { stride *= 1.09; }
     }
-    t += stride;
-    stride *= 1.09;
   }
   return vec4<f32>(0.0);
 }
@@ -846,15 +863,18 @@ fn mirrored_scene(s: vec3<f32>, dir: vec3<f32>, body: vec3<f32>, noise: f32) -> 
 // stands over the water there, in the window.
 var<private> under_open: vec3<f32>;
 var<private> under_over: vec3<f32>;
-fn underside(s: vec3<f32>, dir: vec3<f32>, body: vec3<f32>, scene: vec3<f32>, noise: f32) {
+fn underside(s: vec3<f32>, dir: vec3<f32>, body: vec3<f32>, scene: vec3<f32>) {
   let xy = s.xy + F.cam_pos.xy;
   var sl = vec2<f32>(0.0);
+  let fp = pixel_at(s) / max(dir.z, 0.05); // waves smaller than a pixel would only be noise
   for (var c = 0u; c < {{CASCADES}}u; c++) {
-    sl += textureSampleLevel(derivTex, sampR, xy * U.cascInvL[c >> 2u][c & 3u], c, 0.0).xy;
+    let invL = U.cascInvL[c >> 2u][c & 3u];
+    let w = 1.0 - smoothstep(0.03, 0.12, fp * invL);
+    if (w > 0.0) { sl += w * textureSampleLevel(derivTex, sampR, xy * invL, c, 0.0).xy; }
   }
   let n = normalize(vec3<f32>(-sl * exp(-length(s) / 150.0), 1.0));
   let down = reflect(dir, -n);
-  let member = mirrored_scene(s, down, body, noise);
+  let member = mirrored_scene(s, down, body);
   let mirrored = mix(scattered(body, 0.0, down, FAR), member.rgb, member.a);
   let out = refract(dir, -n, 1.0 / WATER_ETA);
   under_open = mirrored;
@@ -875,7 +895,9 @@ fn underside(s: vec3<f32>, dir: vec3<f32>, body: vec3<f32>, scene: vec3<f32>, no
   let dir = ray.d;
   let level = U.center.z - F.cam_pos.z; // camera-relative, as every point here
   let body = water_body(vec3<f32>(0.0, 0.0, 1.0));
-  ext = U.ext.rgb * mix(1.0, 0.55, in.under);
+  let clearest = vec3<f32>(min(U.ext.r, min(U.ext.g, U.ext.b)));
+  ext = select(mix(clearest, U.ext.rgb, 0.6) * 0.8, U.ext.rgb * 0.55, in.under > 0.5);
+  ext_down = select(mix(clearest, U.ext.rgb, 0.25) * 0.6, ext, in.under > 0.5) * DOWN;
   let grain = fract(52.9829189 * fract(dot(in.pos.xy, vec2<f32>(0.06711056, 0.00583715))));
   var p = vec3<f32>(0.0);
   var cover = 1.0;
@@ -929,7 +951,7 @@ fn underside(s: vec3<f32>, dir: vec3<f32>, body: vec3<f32>, scene: vec3<f32>, no
   if (up_at < FAR) {
     let fade = transmission(up_at, 0.0);
     if (max(fade.r, max(fade.g, fade.b)) > 0.004) {
-      underside(p + dir * up_at, dir, body, scene, grain);
+      underside(p + dir * up_at, dir, body, scene);
       open = under_open * fade;
       over = under_over * fade;
     }
@@ -1057,6 +1079,16 @@ fn ground_color(p: vec3<f32>, under: f32, px: f32) -> vec3<f32> {
   return alb * light * mix(0.35, 1.0, exp(-under / 9.0));
 }
 
+// Whether less than 2% of the seabed at `p` comes up through the surface to a camera over it: then its detail
+// is not worth working out (deep or murky water, or far away).
+fn lost_in_water(p: vec3<f32>, dir: vec3<f32>) -> bool {
+  let level = U.center.z - F.cam_pos.z;
+  if (U.cut.w > 0.5 || level > -3.0) { return false; }
+  let drop = level - p.z;
+  let t = water_transmission(drop / sqrt(1.0 - (1.0 - dir.z * dir.z) * WATER_ETA * WATER_ETA), drop);
+  return max(t.r, max(t.g, t.b)) < 0.02;
+}
+
 @fragment fn fs(@builtin(position) pos: vec4<f32>) -> FOut {
   let ray = view_ray(pos.xy / F.params.zw);
   let bed = U.bed.x - F.cam_pos.z;
@@ -1088,6 +1120,8 @@ fn ground_color(p: vec3<f32>, under: f32, px: f32) -> vec3<f32> {
     let w = max(0.09, 2.5 * px);
     col = mix(col, vec3<f32>(0.62, 0.54, 0.40) * (sky_light(vec3<f32>(0.0, 0.0, 1.0)) + 0.35 * sun_light()),
               0.8 * (1.0 - smoothstep(0.4 * w, w, bed - p.z)));
+  } else if (lost_in_water(p, ray.d)) {
+    col = vec3<f32>(0.39, 0.32, 0.225) * 0.9 * (sun_light() * 0.4 + sky_light(vec3<f32>(0.0, 0.0, 1.0)) * 1.1);
   } else {
     col = floor_color(world, px / max(-ray.d.z, 0.05));
   }

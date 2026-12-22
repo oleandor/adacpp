@@ -11,6 +11,7 @@
 #include <memory>
 #include <vector>
 
+#include "glb_effects.h"
 #include "native_device.h"
 #include "renderer.h"
 
@@ -576,6 +577,9 @@ void test_cutaway_takes_the_water_on_the_viewers_side(NativeDevice &dev) {
     const auto high = s.shown(-11, 0, -2), low = s.shown(-11, 0, -13);
     CHECK(high[2] > high[0] + 40);                                      // the face is water,
     CHECK(high[0] + high[1] + high[2] > low[0] + low[1] + low[2] + 20); // darker further down,
+    CHECK(low[0] + low[1] + low[2] > 110);                              // but never black;
+    const auto sand = s.shown(-11, 2, -16);
+    CHECK(sand[0] > sand[2] - 25); // the seabed just behind the face still is sand;
     const auto ground = s.shown(0, 0, -18), sky = s.shown(-11, 0, 6);
     CHECK(ground[0] > ground[2] + 10);     // the ground is not blue,
     CHECK(sky[0] + sky[1] + sky[2] > 380); // and over the water there is sky.
@@ -731,6 +735,32 @@ void test_bad_input_does_not_crash(NativeDevice &dev) {
 
 } // namespace
 
+// The settings as a host's JSON has them (what the browser's setOcean takes): every key reaches its field, and
+// what is left out, of the wrong type or out of range falls back.
+void test_settings_from_json() {
+    const OceanDesc none, d = ocean_from_json("{}");
+    CHECK(d.enabled && d.transparent && d.seabed && !d.cutaway && !d.cutaway_steel);
+    CHECK(d.clarity == none.clarity && d.water_depth == 0.0f && d.cutaway_direction == OceanCut::Camera);
+    const OceanDesc o = ocean_from_json(R"({"enabled":true,"transparent":false,"clarity":40,"seabed":false,
+        "waterDepth":85,"cutaway":true,"cutawayDirection":"y","cutawayPosition":-0.5,"cutawaySteel":true,
+        "quality":"high","reflections":false})");
+    CHECK(!o.transparent && o.clarity == 40.0f && !o.seabed && o.water_depth == 85.0f);
+    CHECK(o.cutaway && o.cutaway_direction == OceanCut::Y && o.cutaway_position == -0.5f && o.cutaway_steel);
+    CHECK(o.quality == OceanQuality::High && !o.reflections);
+    CHECK(ocean_from_json(R"({"cutawayDirection":"x"})").cutaway_direction == OceanCut::X);
+    const OceanDesc bad = ocean_from_json(R"({"cutaway":true,"cutawayDirection":7,"cutawayPosition":90})");
+    CHECK(bad.cutaway && bad.cutaway_direction == OceanCut::Camera && bad.cutaway_position == 4.0f);
+    // `absorption` alone, from before `clarity`: it decides.
+    CHECK(ocean_from_json(R"({"absorption":0.3})").clarity == 0.0f);
+    bool threw = false;
+    try {
+        ocean_from_json("{");
+    } catch (const std::exception &) {
+        threw = true;
+    }
+    CHECK(threw);
+}
+
 int main() {
     std::unique_ptr<NativeDevice> dev;
     try {
@@ -754,6 +784,7 @@ int main() {
     test_camera_under_water(*dev);
     test_far_plane_does_not_end_the_sea(*dev);
     test_seabed(*dev);
+    test_settings_from_json();
     test_bad_input_does_not_crash(*dev);
     std::printf("%d checks, %d failed\n", checks, failures);
     return failures ? 1 : 0;
