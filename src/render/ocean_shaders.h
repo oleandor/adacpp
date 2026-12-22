@@ -527,10 +527,11 @@ fn sun_reach(rel: vec3<f32>, soft: f32, taps: i32) -> f32 {
   return mix(1.0, lit / f32(taps), U.shadow.y);
 }
 
-// The colour deep water settles to, seen from above with the surface normal `n`; `lit` of the sun reaches it
-// (what keeps the sun off keeps some of the sky off too).
+// The colour deep water settles to, seen from above with the surface normal `n`; `lit` of the sun reaches it.
+// What keeps the sun off keeps a little of the sky off too, but the sunlit water around still shines into it.
 fn water_body(n: vec3<f32>, lit: f32) -> vec3<f32> {
-  let c = U.water.rgb * (sky_light(n) * 1.6 * mix(0.75, 1.0, lit) + sun_light() * max(U.sun.z, 0.0) * 0.8 * lit);
+  let sun = sun_light() * max(U.sun.z, 0.0) * 0.8 * mix(0.09, 1.0, lit);
+  let c = U.water.rgb * (sky_light(n) * 1.6 * mix(0.9, 1.0, lit) + sun);
   return mix(vec3<f32>(dot(c, vec3<f32>(0.2126, 0.7152, 0.0722))), c, 0.85); // what floats in it is grey
 }
 
@@ -937,6 +938,7 @@ fn mirrored_scene(s: vec3<f32>, dir: vec3<f32>, body: vec3<f32>) -> vec4<f32> {
 }
 
 const SHAFT_TAPS: i32 = 10;
+const SHAFTS: bool = {{CASCADES}}u > 3u; // from inside the water, at High only: hardly seen for what they cost
 
 // The surface from below at `s` (camera-relative): the sky squeezed into a bright round window overhead, the
 // water and what stands in it mirrored outside that. Into under_open, and into under_over with `scene`, what
@@ -1026,7 +1028,7 @@ fn underside(s: vec3<f32>, dir: vec3<f32>, body: vec3<f32>, scene: vec3<f32>) {
   // How much of the light on the way is sunlight past the model: at a few points, closer together where more of
   // what is scattered there still comes out.
   var lit = 1.0;
-  if (U.shadow.x > 0.5) {
+  if (U.shadow.x > 0.5 && (SHAFTS || in.under < 0.5)) {
     let d = textureLoad(scene_depth, at, 0);
     let k = max(min(ext.r, min(ext.g, ext.b)), 1e-4);
     let len = select(up_at, min(up_at, max(dot(rel_at(uv, d) - p, dir), 0.0)), d > 0.0);

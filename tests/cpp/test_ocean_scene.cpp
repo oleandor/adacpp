@@ -821,7 +821,7 @@ void test_shadow_on_the_water(NativeDevice &dev) {
                         {1, 1, 1, 1});
     };
     const double lit = water_brightness(dev, off, sunny, roof), shaded = water_brightness(dev, ocean, sunny, roof);
-    CHECK(shaded < 0.75 * lit);
+    CHECK(shaded < 0.75 * lit && shaded > 0.63 * lit); // the sky and the sunlit water around still light it
     CHECK(std::fabs(water_brightness(dev, ocean, sunny, [](Renderer &) {}) - lit) < 1);
     AppearanceDesc none = sunny;
     none.shadows = false;
@@ -922,6 +922,32 @@ void test_shadow_in_the_water(NativeDevice &dev) {
     }
     CHECK(face[1] < face[0] - 15);
     CHECK(std::abs(beside[1] - beside[0]) <= 6);
+
+    // From inside the water it dims what the water scatters at High only.
+    int dimmed[2];
+    for (const bool high : {false, true}) {
+        int open[2];
+        for (int on = 0; on < 2; ++on) {
+            Stage s(dev, 20.0f);
+            const Mat4 view = look_at({0, 0, -6}, {0, 10, -6}, {0, 0, 1});
+            const Mat4 proj = perspective_proj(60.0f, 1.0f, 0.1f, 300.0f);
+            s.r.set_camera(view.data(), proj.data(), false);
+            roof(s.r, 0, 6, -6);
+            OceanDesc in = ocean;
+            in.clarity = 25.0f;
+            in.seabed = false;
+            in.quality = high ? OceanQuality::High : OceanQuality::Low;
+            in.shadows = on != 0;
+            s.r.set_ocean(in);
+            s.r.set_time(0.0);
+            s.draw();
+            const auto c = mean_center(s.target.read_rgba(), Stage::kSize);
+            open[on] = int(c[0] + c[1] + c[2]);
+        }
+        dimmed[high] = open[0] - open[1];
+    }
+    CHECK(dimmed[0] == 0);
+    CHECK(dimmed[1] > 10);
 }
 
 // Renderer::set_ocean sanitizes bad input instead of crashing or hanging the simulation.
