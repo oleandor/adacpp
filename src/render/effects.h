@@ -208,7 +208,7 @@ enum class OceanCut : uint32_t {
 struct OceanDesc {
     bool enabled = false;
     float level_z = 0.0f;         // still water level, world z (metres)
-    float wind_speed = 8.0f;      // m/s at 10 m, 2..20 (JONSWAP fetch-limited wind sea)
+    float wind_speed = 8.0f;      // m/s at 10 m over the sea, 0..40 (JONSWAP fetch-limited wind sea)
     float wind_direction = 0.0f;  // radians, the direction the wind blows towards, world xy
     float fetch = 300000.0f;      // metres, the open water the wind has blown over (shapes the wind sea)
     float swell_hs = 0.0f;        // metres, 0 = no swell

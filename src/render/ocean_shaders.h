@@ -411,7 +411,7 @@ struct OceanU {
   cascL:     array<vec4<f32>, 2>,
   cascInvL:  array<vec4<f32>, 2>,
   misc:      vec4<f32>,  // cascades, radius, unresolved roughness, foam_gain
-  sun:       vec4<f32>,  // fx::ocean_sun_direction(), world xyz (unit), w unused
+  sun:       vec4<f32>,  // fx::ocean_sun_direction(), world xyz (unit), w: the horizon / misc.y
   ext:       vec4<f32>,  // fx::ocean_extinction() (1/m, linear RGB), w: 1 = see-through water
   cut:       vec4<f32>,  // the cutaway: normal.xy (to the viewer), the camera's distance to it, w: 1 = on
   bed:       vec4<f32>,  // the seabed's z
@@ -547,6 +547,11 @@ fn view_ray(uv: vec2<f32>) -> Ray {
 }
 // A pixel's size in metres at the camera-relative point `rel`.
 fn pixel_at(rel: vec3<f32>) -> f32 { return U.px.x * max(dot(rel, U.fwd.xyz), 0.0) + U.px.y; }
+// The metres of sea a pixel at `rel` covers along the view direction `dir`, 0 where that is no more than a few.
+fn wide_pixel(rel: vec3<f32>, dir: vec3<f32>) -> f32 {
+  let m = pixel_at(rel) / max(-dir.z, 1e-3);
+  return m * smoothstep(2.0, 10.0, m);
+}
 fn depth_of(rel: vec3<f32>) -> f32 {
   let c = F.view_proj * vec4<f32>(rel + F.cam_pos.xyz, 1.0);
   return clamp(c.z / max(c.w, 1e-6), BEYOND / ahead(rel), 1.0);
@@ -555,6 +560,12 @@ fn depth_of(rel: vec3<f32>) -> f32 {
 fn screen_corner(i: u32) -> vec4<f32> {
   return vec4<f32>(vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u)) * 2.0 - 1.0, 0.0, 1.0);
 }
+
+// The earth's curve: how far the still sea has dropped `r` metres out. Not with the water cut open, which is a
+// look at a flat piece of it, nor in an orthographic view, which has no horizon.
+const EARTH: f32 = 6.371e6;
+fn curved() -> bool { return U.fwd.w < 0.5 && U.cut.w < 0.5; }
+fn earth_drop(r: f32) -> f32 { return select(0.0, r * r / (2.0 * EARTH), curved()); }
 
 // How far apart the drawn grid's vertices stand at `xy`.
 fn grid_cell(xy: vec2<f32>) -> f32 {
@@ -595,14 +606,15 @@ struct VSOut {
   @location(2) height: f32,
 };
 
-// `at`: a direction, and how far out along it (0..1; ocean_gpu.cpp's grid_mesh()).
+// `at`: a direction, and how far out along it (0..1, then on to 2 at the horizon; ocean_gpu.cpp's grid_mesh()).
 @vertex fn vs(@location(0) at: vec3<f32>) -> VSOut {
-  let xy = at.xy * U.grid.x * sinh(U.grid.y * at.z) + U.center.xy;
+  let r = U.grid.x * sinh(U.grid.y * min(at.z, 1.0)) * pow(U.sun.w, max(at.z - 1.0, 0.0));
+  let xy = at.xy * r + U.center.xy;
   let disp = surface_disp(xy, grid_cell(xy));
   var o: VSOut;
   // world.xy: horizontal + the two horizontal FFT offsets (disp.x, disp.z); world.z: still-water level +
   // the vertical offset (disp.y) -- the one swizzle the simulation's output needs for a z-up world.
-  let world = vec3<f32>(xy.x + disp.x, xy.y + disp.z, U.center.z + disp.y);
+  let world = vec3<f32>(xy.x + disp.x, xy.y + disp.z, U.center.z + disp.y - earth_drop(r));
   // o.rel (camera-relative) is for the fragment shader's distance/view-vector only (fresnelWater, the
   // sun-glitter term): F.view_proj already carries the camera's own translation (every other shader in
   // this renderer projects the ABSOLUTE world position, e.g. shaders.h's `frame.view_proj * vec4(world,
@@ -706,6 +718,11 @@ fn see_through(frag: vec4<f32>, s: vec3<f32>, dir: vec3<f32>, sl: vec2<f32>, bod
   }
   if (scene.w == 0.0) { return body; }
   trans /= sum;
+  // Where one pixel covers many metres of sea the depth samples in it are too far apart to tell how much water
+  // there is, but all there is to see is the seabed, and that depth is known.
+  let bed = max(U.center.z - U.bed.x, 0.0);
+  let wide = min(0.1 * wide_pixel(s, dir), 1.0);
+  trans = mix(trans, water_transmission(bed / cosr, bed), wide);
   return scene.rgb / scene.w * SURFACE_LOSS * trans + body * (1.0 - trans);
 }
 
@@ -805,7 +822,8 @@ fn mirrored_model(s: vec3<f32>, V: vec3<f32>, sl: vec2<f32>, rough: f32) -> vec4
   cov.x += unres; cov.y += unres;
   let jx = max(1.0 + jxx, 0.15);
   let jz = max(1.0 + jzz, 0.15);
-  let sl = vec2<f32>(s.x / jx, s.y / jz);
+  var sl = vec2<f32>(s.x / jx, s.y / jz);
+  if (curved()) { sl -= in.rel.xy / EARTH; }
   // The one other swizzle: the "up" slot in the surface normal is z here, not y.
   let nrm = normalize(vec3<f32>(-sl.x, -sl.y, 1.0));
   let J = (1.0 + jxx) * (1.0 + jzz) - jxz * jxz;
@@ -854,10 +872,14 @@ fn mirrored_model(s: vec3<f32>, V: vec3<f32>, sl: vec2<f32>, rough: f32) -> vec4
   var col = body * (1.0 - Fr) + refl * Fr + spec;
   col = mix(col, foamLit, foamMask * 0.95);
 
-  // Beer-Lambert-ish aerial haze towards the horizon, with the water's own colour (a cheap stand-in for
-  // distance absorption; see the hand-back notes on the Phase 2 depth-aware version).
-  let hz = exp(-dist / 4000.0);
-  col = mix(U.water.rgb, col, clamp(hz + 0.4, 0.0, 1.0));
+  // The haze between the eye and the water, in the colour of the sky at the horizon behind it. It lies low:
+  // a camera high up looks through less of it.
+  if (U.fwd.w < 0.5) {
+    let up = max(U.grid.x / 2000.0, 1e-3);
+    let hz = exp(-dist / 30000.0 * (1.0 - exp(-up)) / up);
+    let behind = normalize(vec3<f32>(-V.xy, 0.01 * max(length(V.xy), 1e-3)));
+    col = mix(textureSampleLevel(env_spec, env_samp, env_uv(behind), 0.0).rgb, col, hz);
+  }
   return vec4<f32>(to_target(col), U.water.a * select(1.0, edge, U.cut.w > 0.5));
 }
 )WGSL";
@@ -1192,9 +1214,13 @@ fn lost_in_water(p: vec3<f32>, dir: vec3<f32>) -> bool {
   var ground = false;
   var p = vec3<f32>(0.0);
   if (ray.d.z < -1e-4) {
-    let t = (bed - ray.o.z) / ray.d.z;
+    // The seabed curves with the sea over it: past its own horizon the ray misses it.
+    let bend = earth_drop(length(ray.d.xy));
+    let over = ray.o.z - bed;
+    let disc = ray.d.z * ray.d.z - 4.0 * bend * over;
+    let t = 2.0 * over / (-ray.d.z + sqrt(max(disc, 0.0)));
     p = ray.o + ray.d * t;
-    hit = t > 0.0 && !(cutting && cut_side(p) > 0.0);
+    hit = t > 0.0 && disc >= 0.0 && !(cutting && cut_side(p) > 0.0);
   }
   let toward = dot(U.cut.xy, ray.d.xy);
   if (!hit && cutting && toward < -1e-5) {
@@ -1223,7 +1249,9 @@ fn lost_in_water(p: vec3<f32>, dir: vec3<f32>) -> bool {
   }
   var out: FOut;
   out.color = vec4<f32>(to_target(col), 1.0);
-  out.depth = depth_of(p);
+  // One depth for the whole pixel, while the surface has one for each of its samples: far out, where a pixel
+  // covers more metres of sea than there are under it, the seabed would come up through some of them.
+  out.depth = depth_of(p + ray.d * select(wide_pixel(p, ray.d), 0.0, ground));
   return out;
 }
 )WGSL";
@@ -1289,7 +1317,7 @@ const PI: f32 = 3.14159265358979;
 struct SkyU {
   camRight: vec4<f32>, // world xyz * tan(fovX / 2), w unused
   camUp:    vec4<f32>, // world xyz * tan(fovY / 2), w unused
-  camFwd:   vec4<f32>, // world xyz (unit), w unused
+  camFwd:   vec4<f32>, // world xyz (unit), w: 1 = sky all the way down to the sea
 };
 @group(1) @binding(0) var<uniform> S: SkyU;
 
@@ -1316,7 +1344,10 @@ struct VO { @builtin(position) pos: vec4<f32>, @location(0) dir: vec3<f32> };
 }
 
 @fragment fn fs(in: VO) -> @location(0) vec4<f32> {
-  let c = textureSampleLevel(env_spec, env_samp, env_uv(normalize(in.dir)), 0.0).rgb;
+  // From high up the curved sea ends well below eye level: down to there it is still sky.
+  var dir = normalize(in.dir);
+  if (S.camFwd.w > 0.5) { dir.z = max(dir.z, 0.01); }
+  let c = textureSampleLevel(env_spec, env_samp, env_uv(normalize(dir)), 0.0).rgb;
   if ((F.fx_info.y & 1u) != 0u) { return vec4<f32>(c, 1.0); } // FX_LINEAR, the HDR target
   let v = clamp(c, vec3<f32>(0.0), vec3<f32>(1.0));
   return vec4<f32>(select(1.055 * pow(v, vec3<f32>(1.0 / 2.4)) - 0.055, v * 12.92, v <= vec3<f32>(0.0031308)), 1.0);

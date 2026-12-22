@@ -267,6 +267,18 @@ int main(int argc, char **argv) {
         {"mirror", level, level_at, 50, {}},
         {"mirror-high", level, level_at, 50, [](OceanDesc &o) { o.quality = OceanQuality::High; }},
         {"mirror-off", level, level_at, 50, [](OceanDesc &o) { o.reflections = false; }},
+        // Out to the horizon: from a ship's bridge, from a helicopter, and from far too high up.
+        {"far-bridge", {0.0f, -400.0f, 40.0f}, {0.0f, 0.0f, 20.0f}, 50, {}},
+        {"far-helicopter", {0.0f, -2500.0f, 600.0f}, {0.0f, 0.0f, 0.0f}, 50, {}},
+        {"far-plane", {0.0f, -20000.0f, 10000.0f}, {0.0f, 30000.0f, 0.0f}, 50, {}},
+        {"far-orbit", {0.0f, -300000.0f, 300000.0f}, {0.0f, 900000.0f, 0.0f}, 50, {}},
+        {"storm", {60.0f, -160.0f, 30.0f}, {0.0f, 0.0f, 5.0f}, 50,
+         [](OceanDesc &o) {
+             o.wind_speed = 28.0f;
+             o.swell_hs = 9.0f;
+             o.swell_period = 14.0f;
+             o.patch_size = 760.0f;
+         }},
         {"boat-nobed", boat, boat_at, 50, [](OceanDesc &o) { o.seabed = false; }},
     };
     try {

@@ -122,21 +122,24 @@ struct Mesh {
 // for web-ocean's CDLOD quadtree (see ocean_shaders.h's top comment and the Phase 1 hand-back notes for why a
 // literal port of the quadtree was not attempted). A vertex is a direction and u = 0..1 along it; the shader
 // puts it at H sinh(k u), H the camera's height over the water, which makes the cells the same size on the
-// screen near and far. The outermost ring comes first, so the surface is drawn back to front (it writes no
-// depth). The FFT cascades repeat (see effects.h's OceanDesc::patch_size) well inside the grid.
+// screen near and far. A few rings more go from there to the horizon, u = 1..2. The outermost ring comes first,
+// so the surface is drawn back to front (it writes no depth). The FFT cascades repeat (see effects.h's OceanDesc::patch_size) well inside the grid.
+constexpr uint32_t kHorizonRings = 8;
 Mesh grid_mesh(WGPUDevice device, WGPUQueue queue, uint32_t spokes, uint32_t rings) {
     const uint32_t around = spokes + 1;
     std::vector<float> verts;
-    verts.reserve(size_t(around) * (rings + 1) * 3);
-    for (uint32_t j = 0; j <= rings; ++j) {
+    const uint32_t all = rings + kHorizonRings;
+    verts.reserve(size_t(around) * (all + 1) * 3);
+    for (uint32_t j = 0; j <= all; ++j) {
+        const float u = j <= rings ? float(j) / float(rings) : 1.0f + float(j - rings) / float(kHorizonRings);
         for (uint32_t i = 0; i < around; ++i) {
             const float a = 2.0f * 3.14159265f * float(i % spokes) / float(spokes);
-            verts.insert(verts.end(), {std::cos(a), std::sin(a), float(j) / float(rings)});
+            verts.insert(verts.end(), {std::cos(a), std::sin(a), u});
         }
     }
     std::vector<uint32_t> idx;
-    idx.reserve(size_t(spokes) * rings * 6);
-    for (uint32_t j = rings; j-- > 0;) {
+    idx.reserve(size_t(spokes) * all * 6);
+    for (uint32_t j = all; j-- > 0;) {
         for (uint32_t i = 0; i < spokes; ++i) {
             const uint32_t a = j * around + i, b = a + 1, c = a + around, d = c + 1; // counter-clockwise from above
             idx.insert(idx.end(), {a, c, b, b, c, d});
@@ -154,6 +157,7 @@ Mesh grid_mesh(WGPUDevice device, WGPUQueue queue, uint32_t spokes, uint32_t rin
 constexpr uint32_t kFoamSize = 512;
 constexpr uint32_t kFootMaskSize = 256;
 constexpr uint32_t kOceanBytes = 432;  // OceanU
+constexpr float kEarthRadius = 6.371e6f; // metres; EARTH in ocean_shaders.h
 constexpr float kGridRadius = 3000.0f; // metres, at least; independent of OceanDesc::patch_size (which only
                                        // sets the simulated tile's repeat distance, not how far it is drawn)
 
@@ -489,7 +493,7 @@ struct Ocean::Impl {
     void build_sky_layout() {
         WGPUBindGroupLayoutEntry e = WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
         e.binding = 0;
-        e.visibility = WGPUShaderStage_Vertex;
+        e.visibility = WGPUShaderStage_Vertex | WGPUShaderStage_Fragment;
         e.buffer.type = WGPUBufferBindingType_Uniform;
         WGPUBindGroupLayoutDescriptor ld = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
         ld.label = sv("adacpp.ocean_sky_layout");
@@ -568,6 +572,8 @@ struct Ocean::Impl {
             f[4 + k] = up[k] * inv_y;
             f[8 + k] = fwd[k];
         }
+        const float eye_z = -(view[8] * view[12] + view[9] * view[13] + view[10] * view[14]);
+        f[11] = !desc.cutaway && eye_z > desc.level_z ? 1.0f : 0.0f;
         wgpuQueueWriteBuffer(queue, sky_uniform.get(), 0, f, sizeof(f));
     }
 
@@ -726,7 +732,9 @@ struct Ocean::Impl {
                 cy = view.eye[1] + view.forward[1] * t;
             }
         }
-        const float radius = std::max(kGridRadius, 20.0f * h);
+        // Where the line of sight only just touches the curved sea; the grid's own cells end before that.
+        const float horizon = view.ortho || desc.cutaway ? 0.0f : std::sqrt(2.0f * kEarthRadius * h);
+        const float radius = std::max(kGridRadius, horizon > 0.0f ? std::min(20.0f * h, horizon) : 20.0f * h);
         const float k = std::asinh(radius / h);
         std::vector<float> L(tier.cascades), invL(tier.cascades);
         for (uint32_t c = 0; c < tier.cascades; ++c) {
@@ -758,6 +766,7 @@ struct Ocean::Impl {
         f[32] = sun[0];
         f[33] = sun[1];
         f[34] = sun[2];
+        f[35] = std::max(horizon / radius, 1.0f);
         const auto ext = fx::ocean_extinction(desc);
         std::copy(ext.begin(), ext.end(), f + 36);
         f[39] = desc.transparent ? 1.0f : 0.0f;

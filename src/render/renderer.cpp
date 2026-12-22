@@ -3748,7 +3748,7 @@ struct Renderer::Impl {
     // About how far below the still level the wave troughs go (metres), from the significant heights of a fully
     // developed wind sea and of the swell.
     static float wave_reach(const OceanDesc &d) {
-        return std::clamp(0.7f * std::hypot(0.022f * d.wind_speed * d.wind_speed, d.swell_hs), 0.2f, 5.0f);
+        return std::clamp(0.7f * std::hypot(0.022f * d.wind_speed * d.wind_speed, d.swell_hs), 0.2f, 15.0f);
     }
 
     // Sun shadows (effects.h AppearanceDesc::shadows): kShadowCascades cascaded shadow maps, cast once per
