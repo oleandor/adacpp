@@ -228,10 +228,31 @@ struct RenderStats {
     uint64_t triangles_total = 0;
     uint64_t triangles_drawn = 0;
     uint64_t clusters_occluded = 0;
+    // Line instances the GPU culling draws in chunks of consecutive segments (a model's feature edges): how
+    // many chunks there are, and how many were in view and not hidden behind the faces.
+    uint64_t line_chunks_total = 0;
+    uint64_t line_chunks_drawn = 0;
+    // Of those drawn, the chunks of feature edges small enough on screen to be drawn as plain lines.
+    uint64_t line_chunks_far = 0;
+    // The vertices those chunks were drawn with: what the lines cost a frame, whichever way they are drawn. A
+    // feature edge is 12 as a strip and 2 as a plain line, so a model seen whole should stay near 2 an edge.
+    uint64_t line_vertices_drawn = 0;
     uint32_t draw_calls = 0;
     double cull_ms = 0.0;
     // GPU culling: the drawn / occluded counts live on the GPU and are only filled in by read_cull_stats().
     bool gpu_culled = false;
+    // GPU timing (set_gpu_timing, needs the device's timestamp-query feature): the passes of an earlier frame
+    // (`gpu_timing_frame`, a serial; 0: none yet), read back a few frames late without waiting for the GPU.
+    // With GPU culling, that frame's drawn counts come along (`gpu_counts_frame`) and fill the fields above
+    // that read_cull_stats() would otherwise be needed for, a few frames late.
+    static constexpr uint32_t kMaxGpuPasses = 8;
+    uint64_t gpu_timing_frame = 0;
+    uint64_t gpu_counts_frame = 0;
+    uint32_t gpu_pass_count = 0;
+    const char *gpu_pass_names[kMaxGpuPasses] = {};
+    double gpu_pass_ms[kMaxGpuPasses] = {};
+    // From the first pass's start to the last pass's end (the passes plus the gaps between them).
+    double gpu_span_ms = 0.0;
 };
 
 class Renderer {
@@ -255,6 +276,13 @@ public:
     Renderer &operator=(const Renderer &) = delete;
 
     uint32_t add_geometry(const GeometryDesc &desc);
+    // add_geometry in two steps, for a host that keeps the work off the thread that draws. prepare_geometry is
+    // nearly all of it (clusters, cull records, the buffers' contents) and touches no device: it runs on any
+    // thread, or in another instance of the module (a browser worker). It appends one record to `out`, which
+    // add_prepared_geometry then only uploads: the same geometry add_geometry(desc) makes. `bytes` must be
+    // 4-byte aligned, and of this build (anything else throws); `*used` is how long the record was.
+    static void prepare_geometry(const GeometryDesc &desc, std::vector<uint8_t> &out);
+    uint32_t add_prepared_geometry(const uint8_t *bytes, size_t size, size_t *used = nullptr);
     void update_colors(uint32_t geometry, const uint32_t *colors, size_t count);
     void update_morph(uint32_t geometry, const float *morph, size_t vertex_count);
     void remove_geometry(uint32_t geometry);
@@ -299,6 +327,24 @@ public:
     // `occlusion` allows GPU culling with two-pass occlusion culling (used from 2M triangles); off, the CPU
     // culls (frustum, cone).
     void set_culling(bool frustum, bool cone, bool occlusion = true);
+    // Feature edges (GeometryDesc::edge_faces) a pixel wide, where the GPU culls: a chunk of 64 of them whose
+    // bounding sphere is under `far_radius_px` pixels on screen is drawn as plain lines, 2 vertices an edge
+    // for the strips' 12. 0: strips everywhere. Default 48.
+    void set_edge_lod(float far_radius_px);
+    // Samples per pixel of the scene targets: 4 (multisampled, the default) or 1 (no antialiasing, drawn
+    // straight into the target). A host may drop to 1 while the camera moves and go back to 4 once still.
+    void set_sample_count(uint32_t samples);
+    uint32_t sample_count() const;
+    // GPU pass timing by timestamp queries, where the device has the timestamp-query feature (else ignored):
+    // 0 off (the default), 1 each pass of the frame timed as it is, 2 also the last
+    // render pass split into its triangles and the rest (lines and feature edges, caps, the transparent),
+    // and the HZB build split from the late cull. 2 adds a pass and its target load / store: a diagnosis.
+    void set_gpu_timing(int mode);
+    // Feature edges (GeometryDesc::edge_faces) neither of whose faces is `min_face_px` pixels wide on screen
+    // are left out: they outline nothing a pixel can hold, and where they are dense (a grating far away) they
+    // paint the surface over in the line colour. Between that width and twice it an edge stays or goes by its
+    // own number, so edges come in gradually. 0: every edge is drawn. Default 1.5.
+    void set_edge_min_face(float min_face_px);
     // Section planes: `count` (at most kMaxClipPlanes) planes as (nx, ny, nz, constant), three.js' Plane. A
     // point p of a kClipped instance is cut away where dot(n, p) + constant < 0 for any plane.
     static constexpr size_t kMaxClipPlanes = 6;

@@ -11,34 +11,23 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <cerrno>
 #include <cstdio>
 #include <cstring>
+#include <system_error>
 #include <memory>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
-#ifndef __EMSCRIPTEN__
-#include "../cad/posix_compat.h"
-#endif
-
-#include <json.hpp>
-#include <meshoptimizer.h> // raw decode-into-buffer (decode straight into a disk-backed mmap)
-
-#include "../geom/neutral/ngeom_meshopt.h" // EXT_meshopt_compression decode (RAM fallback / wasm)
 #include "glb_diff.h"
+#include "glb_reader.h" // the bounds-checked GLB reader (shared with the clash check)
 
 namespace adacpp {
 namespace gdiff {
-
-using njson = nlohmann::json;
-
-// Only spill a meshopt-decoded bufferView to disk when it exceeds this — small/common nodes decode in
-// RAM (fast); a larger (>512 MiB) material chunk goes disk-backed so it can't blow RSS. Tuned so the
-// disk path's msync+page-fault overhead is only paid when RAM decode would actually be dangerous.
-constexpr size_t kDiskDecodeThreshold = 512ull << 20; // 512 MiB
 
 inline uint32_t pad4(uint32_t n) {
     return (4 - (n & 3u)) & 3u;
@@ -66,132 +55,19 @@ inline uint64_t meta_signature(const njson &m) {
     return std::hash<std::string>{}(s);
 }
 
-// A readable byte source + element stride. ``owner`` keeps the backing alive: a disk-backed mmap
-// (DiskBuf) or a RAM vector for a meshopt-decoded bufferView, or null when ``ptr`` points straight
-// into the input mmap (raw bufferView).
-struct ByteView {
-    const unsigned char *ptr = nullptr;
-    size_t stride = 0;
-    std::shared_ptr<void> owner;
-};
-
-#ifndef __EMSCRIPTEN__
-// A decoded bufferView living in an unlinked temp file, mmap'd. The decode writes the whole buffer,
-// but it's FILE-backed so the kernel writes dirty pages back to disk (RSS stays bounded by the dirty
-// limit, not the buffer size) — this is what lets a single >2 GB material node be summarised without
-// holding it in RAM. Reads during folding page-fault from disk; pages are reclaimable under pressure.
-struct DiskBuf {
-    void *m = nullptr;
-    size_t size = 0;
-    int fd = -1;
-    ~DiskBuf() {
-        if (m && m != MAP_FAILED)
-            ::munmap(m, size);
-        if (fd >= 0)
-            ::close(fd);
-    }
-};
-
-inline std::shared_ptr<DiskBuf> decode_to_disk(const unsigned char *enc, size_t enc_size, size_t count, size_t stride,
-                                               bool is_index) {
-    size_t dsize = count * stride;
-    if (dsize == 0)
-        return nullptr;
-    std::string tmpl = adacpp::temp_template("adacpp_diffdec");
-    int fd = ::mkstemp(tmpl.data());
-    if (fd < 0)
-        return nullptr;
-    ::unlink(tmpl.c_str()); // disk space freed on close; no path left behind
-    auto db = std::make_shared<DiskBuf>();
-    db->fd = fd;
-    if (::ftruncate(fd, (off_t) dsize) != 0)
-        return nullptr;
-    void *m = ::mmap(nullptr, dsize, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-    if (m == MAP_FAILED)
-        return nullptr;
-    db->m = m;
-    db->size = dsize;
-    int rc = is_index ? ::meshopt_decodeIndexSequence(m, count, stride, enc, enc_size)
-                      : ::meshopt_decodeVertexBuffer(m, count, stride, enc, enc_size);
-    if (rc != 0)
-        return nullptr;
-    ::msync(m, dsize, MS_SYNC);         // force decoded bytes out to the temp file
-    ::madvise(m, dsize, MADV_DONTNEED); // drop them from RSS; folding re-faults what it touches
-    return db;
-}
-#endif
-
-// Resolve an accessor to a ByteView. meshopt bufferViews are decoded — disk-backed when ``disk`` (so
-// a huge node never sits in RAM), else into a RAM vector (small models / wasm). Raw bufferViews point
-// straight into the mmap'd BIN.
-inline ByteView resolve_accessor(const njson &acc, const njson &bvs, const unsigned char *bin, size_t elem, bool disk) {
-    const njson &bv = bvs[acc.at("bufferView").get<int>()];
-    size_t acc_off = acc.value("byteOffset", (size_t) 0);
-    auto ext = bv.find("extensions");
-    if (ext != bv.end() && ext->contains("EXT_meshopt_compression")) {
-        const njson &e = (*ext)["EXT_meshopt_compression"];
-        size_t bo = e.at("byteOffset").get<size_t>();
-        size_t bl = e.at("byteLength").get<size_t>();
-        size_t cnt = e.at("count").get<size_t>();
-        size_t stride = e.at("byteStride").get<size_t>();
-        bool is_index = e.value("mode", std::string("ATTRIBUTES")) != "ATTRIBUTES";
-#ifndef __EMSCRIPTEN__
-        // Disk-spill only the huge nodes; everything else decodes in RAM (no msync/page-fault cost).
-        if (disk && cnt * stride > kDiskDecodeThreshold) {
-            if (auto db = decode_to_disk(bin + bo, bl, cnt, stride, is_index))
-                return {(const unsigned char *) db->m + acc_off, stride, db};
-            // decode_to_disk failed (no /tmp etc.) -> fall through to RAM
-        }
-#endif
-        auto vec = std::make_shared<std::vector<unsigned char>>(
-            is_index ? ::ngeom::meshopt_decode_indices(bin + bo, bl, cnt, stride)
-                     : ::ngeom::meshopt_decode_vertices(bin + bo, bl, cnt, stride));
-        return {vec->data() + acc_off, stride, vec};
-    }
-    size_t stride = (bv.contains("byteStride") && !bv["byteStride"].is_null()) ? bv["byteStride"].get<size_t>() : elem;
-    return {bin + bv.value("byteOffset", (size_t) 0) + acc_off, stride, nullptr};
-}
-
-// Summarise a GLB from an in-memory buffer (portable: native mmap or wasm fetched bytes). Folds one
-// ElementSummary per draw-range; if ``keep`` is set, also gathers world-tris for those node_ids.
-inline std::vector<ElementSummary> summarize_glb_buf(const unsigned char *data, size_t size,
-                                                     const std::unordered_set<std::string> *keep = nullptr,
-                                                     std::vector<float> *keep_tris = nullptr, bool disk = false) {
+// Summarise a parsed GLB: one ElementSummary per draw range; if ``keep`` is set, also gathers
+// world-tris for those node_ids. ``data``/``size`` is the whole input, for dropping its pages.
+inline std::vector<ElementSummary> summarize_glb_doc(const GlbDoc &doc, const std::unordered_set<std::string> *keep,
+                                                     std::vector<float> *keep_tris, bool disk,
+                                                     const unsigned char *data, size_t size) {
     std::vector<ElementSummary> out;
-    if (size < 20 || std::memcmp(data, "glTF", 4) != 0)
-        return out;
-    uint32_t json_len;
-    std::memcpy(&json_len, data + 12, 4);
-    if ((size_t) 20 + json_len + 8 > size)
-        return out;
-    const unsigned char *bin = data + 20 + json_len + 8; // skip the BIN chunk's 8-byte header
-
-    njson j;
-    try {
-        const char *jbeg = (const char *) (data + 20);
-        j = njson::parse(jbeg, jbeg + json_len);
-    } catch (...) {
-        return out;
-    }
-    if (!j.contains("scenes") || !j.contains("bufferViews") || !j.contains("accessors") || !j.contains("nodes") ||
-        !j.contains("meshes"))
-        return out;
-
-    const njson &accessors = j["accessors"];
-    const njson &bufferViews = j["bufferViews"];
-    const njson &nodes = j["nodes"];
-    const njson &meshes = j["meshes"];
-    const njson &scene0 = j["scenes"][j.value("scene", 0)];
-    if (!scene0.contains("extras"))
-        return out;
-    const njson &extras = scene0["extras"];
-
-    // name_of from id_hierarchy[node_id] = [name, parent]
-    std::unordered_map<std::string, std::string> name_of;
-    if (extras.contains("id_hierarchy"))
-        for (auto it = extras["id_hierarchy"].begin(); it != extras["id_hierarchy"].end(); ++it)
-            if (it.value().is_array() && !it.value().empty() && it.value()[0].is_string())
-                name_of[it.key()] = it.value()[0].get<std::string>();
+    const njson &j = doc.json;
+    ViewerGlb tables;
+    if (!viewer_tables(j, tables))
+        return out; // valid, but nothing to summarise
+    const njson &nodes = *tables.nodes;
+    const njson &extras = *tables.extras;
+    const std::unordered_map<std::string, std::string> name_of = element_names(extras);
 
     // guid / etype / meta from extensions.ADA_EXT_data.{design,simulation}_objects
     std::unordered_map<std::string, std::string> guid_of, etype_of;
@@ -216,52 +92,23 @@ inline std::vector<ElementSummary> summarize_glb_buf(const unsigned char *data, 
         }
     }
 
-    // node name -> index, to resolve draw_ranges_<nodeName>
-    std::unordered_map<std::string, int> node_idx;
-    for (size_t i = 0; i < nodes.size(); ++i)
-        if (nodes[i].contains("name") && nodes[i]["name"].is_string())
-            node_idx[nodes[i]["name"].get<std::string>()] = (int) i;
+    const std::unordered_map<std::string, int> node_idx = node_indices(nodes);
 
     // One node (= one material chunk) decoded at a time, folded, then freed.
     for (auto kit = extras.begin(); kit != extras.end(); ++kit) {
         const std::string &key = kit.key();
-        if (key.rfind("draw_ranges_", 0) != 0)
+        if (key.rfind("draw_ranges_", 0) != 0 || !kit.value().is_object())
             continue;
         auto nit = node_idx.find(key.substr(std::string("draw_ranges_").size()));
         if (nit == node_idx.end())
             continue;
-        const njson &node = nodes[nit->second];
-        if (!node.contains("mesh"))
+        PrimitiveView prim;
+        if (!node_primitive(nodes[nit->second], tables, doc.bin, doc.bin_size, disk, prim))
             continue;
-        const njson &prim = meshes[node["mesh"].get<int>()]["primitives"][0];
-        if (!prim.contains("indices") || !prim["attributes"].contains("POSITION"))
-            continue;
-
-        const njson &iacc = accessors[prim["indices"].get<int>()];
-        const size_t isz = (iacc.value("componentType", 5125) == 5125) ? 4 : 2;
-        ByteView posv =
-            resolve_accessor(accessors[prim["attributes"]["POSITION"].get<int>()], bufferViews, bin, 12, disk);
-        ByteView idxv = resolve_accessor(iacc, bufferViews, bin, isz, disk);
-        const size_t idx_count = iacc.at("count").get<size_t>();
-
-        auto read_idx = [&](size_t i) -> uint32_t {
-            if (isz == 4) {
-                uint32_t v;
-                std::memcpy(&v, idxv.ptr + i * idxv.stride, 4);
-                return v;
-            }
-            uint16_t v;
-            std::memcpy(&v, idxv.ptr + i * idxv.stride, 2);
-            return v;
-        };
-        auto read_pos = [&](uint32_t vi, float o[3]) { std::memcpy(o, posv.ptr + (size_t) vi * posv.stride, 12); };
 
         for (auto rit = kit.value().begin(); rit != kit.value().end(); ++rit) {
-            const njson &rng = rit.value();
-            if (!rng.is_array() || rng.size() < 2)
-                continue;
-            size_t start = rng[0].get<size_t>(), count = rng[1].get<size_t>();
-            if (count == 0 || start + count > idx_count)
+            size_t start, count;
+            if (!draw_range(rit.value(), rit.key(), prim.index_count, start, count))
                 continue;
 
             ElementSummary s;
@@ -278,15 +125,35 @@ inline std::vector<ElementSummary> summarize_glb_buf(const unsigned char *data, 
             if (mt != meta_of.end())
                 s.meta_sig = mt->second;
 
-            const size_t ntri = count / 3;
-            s.tri_count = (uint32_t) ntri;
             double cx = 0, cy = 0, cz = 0, area = 0;
             std::array<double, 3> mn{1e300, 1e300, 1e300}, mx{-1e300, -1e300, -1e300};
+            if (!prim.triangles) {
+                // Points or lines: the element is its vertices (centroid and box), with no triangles
+                // and no area. Reading its indices as triangle triples would invent geometry.
+                for (size_t i = start; i < start + count; ++i) {
+                    float v[3];
+                    prim.position(prim.index(i), v);
+                    cx += v[0];
+                    cy += v[1];
+                    cz += v[2];
+                    for (int d = 0; d < 3; ++d) {
+                        mn[d] = std::min(mn[d], (double) v[d]);
+                        mx[d] = std::max(mx[d], (double) v[d]);
+                    }
+                }
+                s.centroid = {cx / (double) count, cy / (double) count, cz / (double) count};
+                s.bbox_min = mn;
+                s.bbox_max = mx;
+                out.push_back(std::move(s));
+                continue;
+            }
+            const size_t ntri = count / 3;
+            s.tri_count = (uint32_t) ntri;
             const bool want = keep && keep_tris && keep->count(s.node_id);
             for (size_t t = 0; t < ntri; ++t) {
                 float v[3][3];
                 for (int k = 0; k < 3; ++k)
-                    read_pos(read_idx(start + 3 * t + k), v[k]);
+                    prim.position(prim.index(start + 3 * t + k), v[k]);
                 for (int k = 0; k < 3; ++k) {
                     cx += v[k][0];
                     cy += v[k][1];
@@ -325,6 +192,19 @@ inline std::vector<ElementSummary> summarize_glb_buf(const unsigned char *data, 
     return out;
 }
 
+// Summarise a GLB from an in-memory buffer (portable: native mmap or wasm fetched bytes).
+inline std::vector<ElementSummary> summarize_glb_buf(const unsigned char *data, size_t size,
+                                                     const std::unordered_set<std::string> *keep = nullptr,
+                                                     std::vector<float> *keep_tris = nullptr, bool disk = false) {
+    // Unreadable input throws std::runtime_error saying why; a valid GLB with no elements gives {}.
+    const GlbDoc doc = glb_parse(data, size);
+    try {
+        return summarize_glb_doc(doc, keep, keep_tris, disk, data, size);
+    } catch (const njson::exception &e) {
+        throw std::runtime_error(std::string("malformed GLB: unexpected JSON structure: ") + e.what());
+    }
+}
+
 #ifndef __EMSCRIPTEN__
 // Native wrapper: mmap the GLB so the file stays page-cache/file-backed (out of the RSS the worker
 // cap measures) and the encoded bytes are dropped after the scan.
@@ -333,22 +213,29 @@ inline std::vector<ElementSummary> summarize_glb_file(const std::string &path,
                                                       std::vector<float> *keep_tris = nullptr) {
     int fd = ::open(path.c_str(), O_RDONLY);
     if (fd < 0)
-        return {};
+        throw std::runtime_error("cannot open GLB '" + path +
+                                 "': " + std::error_code(errno, std::generic_category()).message());
     struct stat st;
     if (::fstat(fd, &st) != 0 || st.st_size <= 0) {
         ::close(fd);
-        return {};
+        throw std::runtime_error("cannot read GLB '" + path + "': the file is empty or not a regular file");
     }
     size_t sz = (size_t) st.st_size;
     void *m = ::mmap(nullptr, sz, PROT_READ, MAP_PRIVATE, fd, 0);
     ::close(fd);
     if (m == MAP_FAILED)
-        return {};
+        throw std::runtime_error("cannot map GLB '" + path +
+                                 "': " + std::error_code(errno, std::generic_category()).message());
     ::madvise(m, sz, MADV_SEQUENTIAL);
-    auto out = summarize_glb_buf((const unsigned char *) m, sz, keep, keep_tris, /*disk=*/true);
-    ::madvise(m, sz, MADV_DONTNEED);
-    ::munmap(m, sz);
-    return out;
+    try {
+        auto out = summarize_glb_buf((const unsigned char *) m, sz, keep, keep_tris, /*disk=*/true);
+        ::madvise(m, sz, MADV_DONTNEED);
+        ::munmap(m, sz);
+        return out;
+    } catch (const std::exception &e) {
+        ::munmap(m, sz);
+        throw std::runtime_error(path + ": " + e.what()); // name the file: diff reads two
+    }
 }
 #endif // __EMSCRIPTEN__
 

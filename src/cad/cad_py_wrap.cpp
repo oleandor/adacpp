@@ -25,6 +25,7 @@
 #include "step_emit.h"           // native AP242 STEP advanced-B-rep emitter (native STEP->STEP writer)
 #include "brep_file_convert.h"   // shared STEP<->IFC file writers (also compiled into the wasm writer)
 #include "ifc_reader.h"          // native IFC advanced-B-rep reader -> ng:: (native IFC->STEP path)
+#include "face_decompose.h"      // any face -> surface + ordered wires of 3D curves and pcurves
 
 #ifndef __EMSCRIPTEN__
 #include "../diff/glb_diff_native.h" // GLB model-diff core (summary match + removed overlay); file/mmap-based, native-only
@@ -1023,6 +1024,29 @@ Mesh stream_step_to_meshes_impl(const std::string &path, const std::string &pipe
     return out;
 }
 
+// The converters below report failure as a negative count; their bindings turn that into a
+// RuntimeError that says why. The C++ core only says "failed", so the cause is worked out here from the
+// arguments, most specific first.
+[[noreturn]] static void throw_convert_failure(const char *verb, const std::string &in_path,
+                                               const std::string &out_path, const std::string *pipeline = nullptr,
+                                               bool subset = false) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    std::string why;
+    if (std::ifstream(in_path, std::ios::binary).good() == false || fs::is_directory(in_path, ec))
+        why = "cannot read the input file '" + in_path + "'";
+    else if (pipeline && !pipeline->empty() && !adacpp::ngeom::parse_track(*pipeline))
+        why = "unknown tessellation track '" + *pipeline + "' (see tess_tracks())";
+    else if (!fs::path(out_path).parent_path().empty() && !fs::is_directory(fs::path(out_path).parent_path(), ec))
+        why = "cannot write the output '" + out_path + "': its directory does not exist";
+    else if (subset)
+        why = "no product matched include_guids, or the output '" + out_path + "' could not be written";
+    else
+        why = "the input '" + in_path + "' holds no readable model, or the output '" + out_path +
+              "' could not be written";
+    throw std::runtime_error(std::string(verb) + " failed: " + why);
+}
+
 // Native STEP -> GLB file: stream the .stp, tessellate each solid, bake its world transform(s) and
 // colour, and write a merge-by-colour GLB matching the adapy viewer's structure. The threaded core
 // now lives in step_to_glb_stream.h (adacpp::stream_step_to_glb) so the standalone OCC-free STP2GLB
@@ -1030,20 +1054,26 @@ Mesh stream_step_to_meshes_impl(const std::string &path, const std::string &pipe
 int stream_step_to_glb_impl(const std::string &in_path, const std::string &out_path, double deflection,
                             double angular_deg, int num_threads, bool meshopt, double model_scale, bool face_regions,
                             const std::string &pipeline, bool pin_boundary) {
-    return (int) adacpp::stream_step_to_glb(in_path, out_path, deflection, angular_deg, num_threads, meshopt,
-                                            /*spill_dir=*/"", model_scale, face_regions, pipeline, pin_boundary);
+    const int n = (int) adacpp::stream_step_to_glb(in_path, out_path, deflection, angular_deg, num_threads, meshopt,
+                                                   /*spill_dir=*/"", model_scale, face_regions, pipeline, pin_boundary);
+    if (n < 0)
+        throw_convert_failure("stream_step_to_glb", in_path, out_path, &pipeline);
+    return n;
 }
 
 // Native OCC-free IFC -> GLB (IfcResolver: geometry + colour + spatial tree, baked to metres).
 // Parallel: LPT-ordered products across `num_threads` workers (0 = cgroup-aware auto). Returns the
-// number of products written, or -1 on error.
+// number of products written; throws on error (the binding turns it into a RuntimeError).
 int stream_ifc_to_glb_impl(const std::string &in_path, const std::string &out_path, double deflection,
                            double angular_deg, bool meshopt, double model_scale, int num_threads,
                            const std::string &pipeline, bool face_regions, bool pin_boundary,
                            const std::vector<std::string> &include_guids) {
-    return (int) adacpp::stream_ifc_to_glb(in_path, out_path, deflection, angular_deg, meshopt,
-                                           /*spill_dir=*/"", model_scale, num_threads, pipeline, face_regions,
-                                           pin_boundary, include_guids);
+    const int n = (int) adacpp::stream_ifc_to_glb(in_path, out_path, deflection, angular_deg, meshopt,
+                                                  /*spill_dir=*/"", model_scale, num_threads, pipeline, face_regions,
+                                                  pin_boundary, include_guids);
+    if (n < 0)
+        throw_convert_failure("stream_ifc_to_glb", in_path, out_path, &pipeline, !include_guids.empty());
+    return n;
 }
 
 // Threaded OCC-free STEP -> STL / OBJ (same reader + parallel tessellation as the GLB core, but bakes
@@ -1052,8 +1082,11 @@ int stream_ifc_to_glb_impl(const std::string &in_path, const std::string &out_pa
 long stream_step_to_mesh_impl(const std::string &in_path, const std::string &out_path, const std::string &fmt,
                               double deflection, double angular_deg, int num_threads, double model_scale) {
     adacpp::MeshFormat mf = (fmt == "obj" || fmt == "OBJ") ? adacpp::MeshFormat::OBJ : adacpp::MeshFormat::STL;
-    return adacpp::stream_step_to_mesh(in_path, out_path, mf, deflection, angular_deg, num_threads,
-                                       /*spill_dir=*/"", model_scale);
+    const long n = adacpp::stream_step_to_mesh(in_path, out_path, mf, deflection, angular_deg, num_threads,
+                                               /*spill_dir=*/"", model_scale);
+    if (n < 0)
+        throw_convert_failure("stream_step_to_mesh", in_path, out_path);
+    return n;
 }
 
 // GLB model diff: parse two GLBs into per-element summaries, match them, and emit colour ops keyed by
@@ -1070,15 +1103,8 @@ long stream_step_to_mesh_impl(const std::string &in_path, const std::string &out
 nb::dict glb_diff_impl(const std::string &scene_path, const std::string &ref_path, const std::string &mode_s,
                        double tol, uint32_t overlay_rgba) {
     using namespace adacpp::gdiff;
-    Mode mode = Mode::NameThenCentroid;
-    if (mode_s == "byName")
-        mode = Mode::ByName;
-    else if (mode_s == "byGuid")
-        mode = Mode::ByGuid;
-    else if (mode_s == "byCentroid")
-        mode = Mode::ByCentroid;
-    else if (mode_s == "byProperty")
-        mode = Mode::ByProperty;
+    // Throws std::invalid_argument (a Python ValueError) for an unknown mode, before any file is read.
+    const Mode mode = parse_mode(mode_s);
 
     std::vector<ElementSummary> ss = summarize_glb_file(scene_path);
     std::vector<ElementSummary> rs = summarize_glb_file(ref_path);
@@ -1119,14 +1145,27 @@ nb::dict glb_diff_impl(const std::string &scene_path, const std::string &ref_pat
 
 // Single-threaded, mmap-free STEP -> GLB (the wasm/OPFS core, exercised natively here as a parity
 // oracle). Creates a temp spill dir, runs step_to_glb_single, returns the triangle count.
+long scan_ifc_members_to_jsonl_impl(const std::string &in_path, const std::string &out_path) {
+    // write_members_jsonl scans whatever it can open: an unreadable input would look like an empty model.
+    std::error_code ec;
+    if (!std::ifstream(in_path, std::ios::binary).good() || std::filesystem::is_directory(in_path, ec))
+        throw_convert_failure("scan_ifc_members_to_jsonl", in_path, out_path);
+    const long n = adacpp::ifc_read::write_members_jsonl(in_path, out_path);
+    if (n < 0)
+        throw_convert_failure("scan_ifc_members_to_jsonl", in_path, out_path);
+    return n;
+}
+
 long stream_step_to_glb_st_impl(const std::string &in_path, const std::string &out_path, double deflection,
                                 double angular_deg, bool meshopt) {
     std::string tmpl = adacpp::temp_template("adacpp_glbst");
     char *dir = ::mkdtemp(tmpl.data());
     if (!dir)
-        return -1;
+        throw std::runtime_error("stream_step_to_glb_st failed: cannot create a temporary spill directory");
     long n = adacpp::step_to_glb_single(in_path, out_path, dir, deflection, angular_deg, meshopt);
     ::rmdir(dir);
+    if (n < 0)
+        throw_convert_failure("stream_step_to_glb_st", in_path, out_path);
     return n;
 }
 
@@ -2002,7 +2041,7 @@ ShapeHandle non_manifold_merge_impl(const std::vector<ShapeHandle> &shapes, doub
 // Python/C++ boundary per face or per edge would dominate the cost.
 ImprintResult imprint_planar_faces_impl(const std::vector<std::vector<std::array<double, 3>>> &outlines,
                                         const std::vector<std::vector<std::array<double, 3>>> &imprint_curves,
-                                        double tolerance) {
+                                        double tolerance, bool reuse_outline_edges) {
     ImprintResult out;
     if (outlines.empty())
         return out;
@@ -2038,13 +2077,130 @@ ImprintResult imprint_planar_faces_impl(const std::vector<std::vector<std::array
     for (const auto &o : outlines)
         inputs.push_back(mkface(o));
 
-    // per curve, the argument edges it contributed
-    std::vector<std::vector<TopoDS_Edge>> curve_edges;
+    // A curve segment that runs exactly along outline edges, corner to corner, adds nothing to the
+    // fuse: those edges are already there, and the segment's ends are vertices already. As an
+    // argument of its own it is the expensive case -- an edge overlapping other edges along its whole
+    // length, which the fuse resolves pair by pair -- so such a segment is left out and reported as
+    // the edges its outline edges became. (A stiffened deck whose beams follow the plate seams is
+    // all such segments: with them as arguments the fuse took 5x as long as the plates alone.)
+    //
+    // "Exactly" is tighter than the fuse's own tolerance on purpose: a segment that only nearly
+    // meets a corner would move the merged vertex, so it stays an argument and the fuse decides.
+    struct OutlineEdge {
+        gp_Pnt a, b;
+        TopoDS_Edge edge;
+    };
+    std::vector<OutlineEdge> outline_edges;
+    const double eps = std::min(tol, 1e-9);
+    const double cell = 4.0 * eps;
+    using CellKey = std::array<std::int64_t, 3>;
+    struct CellHash {
+        std::size_t operator()(const CellKey &k) const {
+            std::size_t h = 1469598103934665603ull;
+            for (std::int64_t v : k)
+                h = (h ^ std::hash<std::int64_t>{}(v)) * 1099511628211ull;
+            return h;
+        }
+    };
+    // corner cell -> the outline edges that end there
+    std::unordered_map<CellKey, std::vector<int>, CellHash> corner_edges;
+    auto cell_of = [&](const gp_Pnt &p) {
+        return CellKey{(std::int64_t) std::floor(p.X() / cell), (std::int64_t) std::floor(p.Y() / cell),
+                       (std::int64_t) std::floor(p.Z() / cell)};
+    };
+    if (reuse_outline_edges && !imprint_curves.empty()) {
+        for (const TopoDS_Face &f : inputs)
+            for (TopExp_Explorer ex(f, TopAbs_EDGE); ex.More(); ex.Next()) {
+                const TopoDS_Edge e = TopoDS::Edge(ex.Current());
+                TopoDS_Vertex v0, v1;
+                TopExp::Vertices(e, v0, v1);
+                if (v0.IsNull() || v1.IsNull())
+                    continue;
+                const int k = (int) outline_edges.size();
+                outline_edges.push_back({BRep_Tool::Pnt(v0), BRep_Tool::Pnt(v1), e});
+                corner_edges[cell_of(outline_edges[k].a)].push_back(k);
+                corner_edges[cell_of(outline_edges[k].b)].push_back(k);
+            }
+    }
+    // The outline edges that end at `p`, as (edge, its other end).
+    auto edges_at = [&](const gp_Pnt &p, std::vector<std::pair<int, gp_Pnt>> &found) {
+        found.clear();
+        const CellKey c = cell_of(p);
+        for (std::int64_t dx = -1; dx <= 1; ++dx)
+            for (std::int64_t dy = -1; dy <= 1; ++dy)
+                for (std::int64_t dz = -1; dz <= 1; ++dz) {
+                    auto it = corner_edges.find({c[0] + dx, c[1] + dy, c[2] + dz});
+                    if (it == corner_edges.end())
+                        continue;
+                    for (int k : it->second) {
+                        const OutlineEdge &oe = outline_edges[k];
+                        if (oe.a.Distance(p) <= eps)
+                            found.emplace_back(k, oe.b);
+                        else if (oe.b.Distance(p) <= eps)
+                            found.emplace_back(k, oe.a);
+                    }
+                }
+    };
+    // The chain of outline edges from `a` to `b` along the straight segment between them, or
+    // empty when there is none. `longest` picks, at each corner, the edge that goes furthest.
+    auto chain_along = [&](const gp_Pnt &a, const gp_Pnt &b, bool longest) {
+        std::vector<int> chain;
+        const gp_Vec ab(a, b);
+        const double len = ab.Magnitude();
+        std::vector<std::pair<int, gp_Pnt>> found;
+        gp_Pnt at = a;
+        double t_at = 0.0; // distance travelled from a
+        while (b.Distance(at) > eps) {
+            edges_at(at, found);
+            int best = -1;
+            double t_best = 0.0;
+            gp_Pnt p_best;
+            for (const auto &[k, other] : found) {
+                const gp_Vec ao(a, other);
+                const double t = ao.Dot(ab) / len;
+                if (t <= t_at + eps || t > len + eps || ao.Crossed(ab).Magnitude() / len > eps)
+                    continue; // not onward along the segment, or past its end, or off its line
+                if (best < 0 || (longest ? t > t_best : t < t_best)) {
+                    best = k;
+                    t_best = t;
+                    p_best = other;
+                }
+            }
+            if (best < 0)
+                return std::vector<int>{};
+            chain.push_back(best);
+            at = p_best;
+            t_at = t_best;
+        }
+        return chain;
+    };
+
+    // Per curve, per segment: the argument edge it contributed, or the outline edges it runs along.
+    struct Segment {
+        TopoDS_Edge edge;       // null when `along` stands in for it
+        std::vector<int> along; // indices into outline_edges
+    };
+    std::vector<std::vector<Segment>> curve_edges;
     std::vector<TopoDS_Edge> cutters;
     for (const auto &c : imprint_curves) {
-        curve_edges.push_back(mkedges(c));
-        for (const auto &e : curve_edges.back())
-            cutters.push_back(e);
+        std::vector<Segment> segments;
+        for (const TopoDS_Edge &e : mkedges(c)) {
+            Segment seg;
+            if (!outline_edges.empty()) {
+                TopoDS_Vertex v0, v1;
+                TopExp::Vertices(e, v0, v1);
+                const gp_Pnt a = BRep_Tool::Pnt(v0), b = BRep_Tool::Pnt(v1);
+                seg.along = chain_along(a, b, true);
+                if (seg.along.empty())
+                    seg.along = chain_along(a, b, false);
+            }
+            if (seg.along.empty()) {
+                seg.edge = e;
+                cutters.push_back(e);
+            }
+            segments.push_back(std::move(seg));
+        }
+        curve_edges.push_back(std::move(segments));
     }
 
     TopoDS_Shape res;
@@ -2165,18 +2321,24 @@ ImprintResult imprint_planar_faces_impl(const std::vector<std::vector<std::array
         }
         return got;
     };
-
     out.sources.reserve(inputs.size());
     for (const auto &f : inputs)
         out.sources.push_back(history(f, fmap));
 
     out.curve_sources.reserve(curve_edges.size());
-    for (const auto &edges_ : curve_edges) {
+    for (const auto &segments : curve_edges) {
         std::vector<int> got;
-        for (const auto &e : edges_)
+        auto add = [&](const TopoDS_Edge &e) {
             for (int idx : history(e, emap))
                 if (std::find(got.begin(), got.end(), idx) == got.end())
                     got.push_back(idx);
+        };
+        for (const Segment &seg : segments) {
+            if (!seg.edge.IsNull())
+                add(seg.edge);
+            for (int k : seg.along)
+                add(outline_edges[k].edge);
+        }
         out.curve_sources.push_back(std::move(got));
     }
     return out;
@@ -4068,22 +4230,51 @@ std::pair<std::vector<float>, std::vector<uint32_t>> meshopt_simplify_mesh_impl(
 
 // EXT_meshopt_compression codecs (replace the sdist-only PyPI `meshoptimizer`). The adapy GLB
 // packer feeds raw bytes; we wrap the vendored meshoptimizer C encoder/decoder.
+// Arguments come from Python, so each is checked here: meshoptimizer only asserts on them, and reads
+// count x stride bytes of whatever it is given.
+void meshopt_check_vertex_args(size_t have, size_t count, size_t stride, bool encode) {
+    if (stride == 0 || stride > 256 || stride % 4 != 0)
+        throw std::invalid_argument("meshopt vertex buffer: stride " + std::to_string(stride) +
+                                    " is not a multiple of 4 in 4..256");
+    if (count > SIZE_MAX / 2 / stride)
+        throw std::invalid_argument("meshopt vertex buffer: count x stride overflows");
+    if (encode && have < count * stride)
+        throw std::invalid_argument("meshopt vertex buffer: data has " + std::to_string(have) + " bytes, " +
+                                    std::to_string(count) + " x " + std::to_string(stride) + " needs " +
+                                    std::to_string(count * stride));
+}
 nb::bytes meshopt_encode_vertex_buffer_impl(nb::bytes data, size_t count, size_t stride) {
+    meshopt_check_vertex_args(data.size(), count, stride, true);
     auto v = ngeom::meshopt_encode_vertices(data.c_str(), count, stride);
     return nb::bytes(reinterpret_cast<const char *>(v.data()), v.size());
 }
 nb::bytes meshopt_encode_index_sequence_impl(nb::bytes idx, size_t count, size_t vertex_count) {
+    if (count > SIZE_MAX / 8 || idx.size() < count * 4)
+        throw std::invalid_argument("meshopt index sequence: data has " + std::to_string(idx.size()) + " bytes, " +
+                                    std::to_string(count) + " uint32 indices need more");
     auto v = ngeom::meshopt_encode_indices(reinterpret_cast<const uint32_t *>(idx.c_str()), count, vertex_count);
     return nb::bytes(reinterpret_cast<const char *>(v.data()), v.size());
 }
 nb::bytes meshopt_decode_vertex_buffer_impl(nb::bytes enc, size_t count, size_t stride) {
+    meshopt_check_vertex_args(0, count, stride, false);
     auto v =
         ngeom::meshopt_decode_vertices(reinterpret_cast<const unsigned char *>(enc.c_str()), enc.size(), count, stride);
+    if (v.size() != count * stride) // empty for count > 0: the data does not decode
+        throw std::invalid_argument("meshopt vertex buffer failed to decode (corrupt data, or not " +
+                                    std::to_string(count) + " x " + std::to_string(stride) + " bytes)");
     return nb::bytes(reinterpret_cast<const char *>(v.data()), v.size());
 }
 nb::bytes meshopt_decode_index_sequence_impl(nb::bytes enc, size_t count, size_t index_size) {
+    if (index_size != 2 && index_size != 4)
+        throw std::invalid_argument("meshopt index sequence: index_size " + std::to_string(index_size) +
+                                    " is not 2 or 4");
+    if (count > SIZE_MAX / 2 / index_size)
+        throw std::invalid_argument("meshopt index sequence: count x index_size overflows");
     auto v = ngeom::meshopt_decode_indices(reinterpret_cast<const unsigned char *>(enc.c_str()), enc.size(), count,
                                            index_size);
+    if (v.size() != count * index_size)
+        throw std::invalid_argument("meshopt index sequence failed to decode (corrupt data, or not " +
+                                    std::to_string(count) + " indices)");
     return nb::bytes(reinterpret_cast<const char *>(v.data()), v.size());
 }
 
@@ -7063,6 +7254,82 @@ void cad_module(nb::module_ &m) {
         .def_ro("v_closed", &AdvancedFaceData::v_closed)
         .def_ro("bounds", &AdvancedFaceData::bounds);
 
+    {
+        namespace fd = adacpp::face_decompose;
+        nb::class_<fd::Curve3dData>(m, "Curve3dData")
+            .def_ro("type", &fd::Curve3dData::type)
+            .def_ro("location", &fd::Curve3dData::location)
+            .def_ro("direction", &fd::Curve3dData::direction)
+            .def_ro("axis", &fd::Curve3dData::axis)
+            .def_ro("x_direction", &fd::Curve3dData::x_direction)
+            .def_ro("y_direction", &fd::Curve3dData::y_direction)
+            .def_ro("radius", &fd::Curve3dData::radius)
+            .def_ro("major_radius", &fd::Curve3dData::major_radius)
+            .def_ro("minor_radius", &fd::Curve3dData::minor_radius)
+            .def_ro("degree", &fd::Curve3dData::degree)
+            .def_ro("poles", &fd::Curve3dData::poles)
+            .def_ro("knots", &fd::Curve3dData::knots)
+            .def_ro("multiplicities", &fd::Curve3dData::multiplicities)
+            .def_ro("weights", &fd::Curve3dData::weights)
+            .def_ro("closed", &fd::Curve3dData::closed)
+            .def_ro("periodic", &fd::Curve3dData::periodic)
+            .def_ro("approximated", &fd::Curve3dData::approximated);
+
+        nb::class_<fd::Pcurve2dData>(m, "Pcurve2dData")
+            .def_ro("degree", &fd::Pcurve2dData::degree)
+            .def_ro("poles", &fd::Pcurve2dData::poles)
+            .def_ro("knots", &fd::Pcurve2dData::knots)
+            .def_ro("multiplicities", &fd::Pcurve2dData::multiplicities)
+            .def_ro("weights", &fd::Pcurve2dData::weights)
+            .def_ro("closed", &fd::Pcurve2dData::closed)
+            .def_ro("periodic", &fd::Pcurve2dData::periodic);
+
+        nb::class_<fd::DecomposedEdge>(m, "DecomposedEdge")
+            .def_ro("start", &fd::DecomposedEdge::start)
+            .def_ro("end", &fd::DecomposedEdge::end)
+            .def_ro("curve", &fd::DecomposedEdge::curve)
+            .def_ro("t_start", &fd::DecomposedEdge::t_start)
+            .def_ro("t_end", &fd::DecomposedEdge::t_end)
+            .def_ro("same_sense", &fd::DecomposedEdge::same_sense)
+            .def_ro("degenerated", &fd::DecomposedEdge::degenerated)
+            .def_ro("seam", &fd::DecomposedEdge::seam)
+            .def_ro("has_pcurve", &fd::DecomposedEdge::has_pcurve)
+            .def_ro("pcurve", &fd::DecomposedEdge::pcurve)
+            .def_ro("pcurve_t_start", &fd::DecomposedEdge::pcurve_t_start)
+            .def_ro("pcurve_t_end", &fd::DecomposedEdge::pcurve_t_end)
+            .def_ro("pcurve_same_sense", &fd::DecomposedEdge::pcurve_same_sense);
+
+        nb::class_<fd::SurfaceData>(m, "SurfaceData")
+            .def_ro("type", &fd::SurfaceData::type)
+            .def_ro("location", &fd::SurfaceData::location)
+            .def_ro("axis", &fd::SurfaceData::axis)
+            .def_ro("x_direction", &fd::SurfaceData::x_direction)
+            .def_ro("y_direction", &fd::SurfaceData::y_direction)
+            .def_ro("direct", &fd::SurfaceData::direct)
+            .def_ro("radius", &fd::SurfaceData::radius)
+            .def_ro("semi_angle", &fd::SurfaceData::semi_angle)
+            .def_ro("major_radius", &fd::SurfaceData::major_radius)
+            .def_ro("minor_radius", &fd::SurfaceData::minor_radius)
+            .def_ro("u_degree", &fd::SurfaceData::u_degree)
+            .def_ro("v_degree", &fd::SurfaceData::v_degree)
+            .def_ro("poles", &fd::SurfaceData::poles)
+            .def_ro("u_knots", &fd::SurfaceData::u_knots)
+            .def_ro("v_knots", &fd::SurfaceData::v_knots)
+            .def_ro("u_multiplicities", &fd::SurfaceData::u_multiplicities)
+            .def_ro("v_multiplicities", &fd::SurfaceData::v_multiplicities)
+            .def_ro("weights", &fd::SurfaceData::weights)
+            .def_ro("u_closed", &fd::SurfaceData::u_closed)
+            .def_ro("v_closed", &fd::SurfaceData::v_closed)
+            .def_ro("u_periodic", &fd::SurfaceData::u_periodic)
+            .def_ro("v_periodic", &fd::SurfaceData::v_periodic)
+            .def_ro("converted", &fd::SurfaceData::converted);
+
+        nb::class_<fd::DecomposedFace>(m, "DecomposedFace")
+            .def_ro("surface", &fd::DecomposedFace::surface)
+            .def_ro("same_sense", &fd::DecomposedFace::same_sense)
+            .def_ro("wires", &fd::DecomposedFace::wires);
+    }
+
     nb::class_<StepShapeData>(m, "StepShapeData")
         .def_ro("shape", &StepShapeData::shape)
         .def_ro("name", &StepShapeData::name)
@@ -7492,32 +7759,34 @@ void cad_module(nb::module_ &m) {
           "end, bake world transform(s) + "
           "colour, and write a merge-by-colour GLB matching the adapy viewer's structure. meshopt=true "
           "(default) bakes EXT_meshopt_compression inline (no Python re-pack). Returns the number of "
-          "solids written (-1 on I/O error, and likewise on an unknown pipeline name). angular_deg in "
+          "solids written (raises RuntimeError, with the reason, on an unreadable input, an unwritable output or an "
+          "unknown pipeline name). angular_deg in "
           "degrees. pipeline selects the tessellation track by name (see tess_tracks(); '' / 'libtess2' "
           "= default, 'cdt' = watertight); pin_boundary is a libtess2-track option. The threaded core "
           "has taken both since the track vocabulary landed — this binding simply never forwarded them, "
           "so every native conversion silently ran libtess2 no matter what the caller selected.");
 
-    m.def("stream_ifc_to_glb", &stream_ifc_to_glb_impl, "in_path"_a, "out_path"_a, "deflection"_a = 0.0,
-          "angular_deg"_a = 20.0, "meshopt"_a = true, "model_scale"_a = 0.0, "num_threads"_a = 0,
-          "pipeline"_a = "libtess2", "face_regions"_a = false, "pin_boundary"_a = true,
-          "include_guids"_a = std::vector<std::string>{},
-          "Native IFC -> GLB file (no ifcopenshell, no OCC): IfcResolver resolves each product's "
-          "geometry + presentation colour + spatial-structure path, tessellates, baked to "
-          "metres into a merge-by-colour GLB matching the viewer. LPT-ordered across num_threads "
-          "workers (0=cgroup-aware auto); curve-only bodies (alignment axes) skipped. Returns products "
-          "written (-1 on error, and likewise on an unknown pipeline name). pipeline selects the "
-          "tessellation track by name (see tess_tracks(); '' / 'libtess2' = default, 'cdt' = "
-          "watertight); face_regions bakes per-face clickable regions into scenes[0].extras; "
-          "pin_boundary is a libtess2-track option. Same three knobs as stream_step_to_glb and the "
-          "same meanings — both feed the same neutral tessellator and the same GLB writer, so none "
-          "of them was ever STEP-specific. include_guids streams only the products whose IFC "
-          "GlobalId is in the sequence ([] = every product, so existing callers are unchanged): it "
-          "builds one branch of a spatial tree without slicing a subset file first. GlobalIds that "
-          "match no body (containers, curve-only axes, ids absent from the file) are reported on "
-          "stderr and skipped; a filter matching NOTHING returns -1 rather than writing an empty "
-          "GLB as if it had succeeded. Products whose body tessellates to nothing are named on "
-          "stderr ([IFC-DROPPED]) and in last_stream_ifc_to_glb_report().");
+    m.def(
+        "stream_ifc_to_glb", &stream_ifc_to_glb_impl, "in_path"_a, "out_path"_a, "deflection"_a = 0.0,
+        "angular_deg"_a = 20.0, "meshopt"_a = true, "model_scale"_a = 0.0, "num_threads"_a = 0,
+        "pipeline"_a = "libtess2", "face_regions"_a = false, "pin_boundary"_a = true,
+        "include_guids"_a = std::vector<std::string>{},
+        "Native IFC -> GLB file (no ifcopenshell, no OCC): IfcResolver resolves each product's "
+        "geometry + presentation colour + spatial-structure path, tessellates, baked to "
+        "metres into a merge-by-colour GLB matching the viewer. LPT-ordered across num_threads "
+        "workers (0=cgroup-aware auto); curve-only bodies (alignment axes) skipped. Returns products "
+        "written (raises RuntimeError, with the reason, on an error or an unknown pipeline name). pipeline selects the "
+        "tessellation track by name (see tess_tracks(); '' / 'libtess2' = default, 'cdt' = "
+        "watertight); face_regions bakes per-face clickable regions into scenes[0].extras; "
+        "pin_boundary is a libtess2-track option. Same three knobs as stream_step_to_glb and the "
+        "same meanings — both feed the same neutral tessellator and the same GLB writer, so none "
+        "of them was ever STEP-specific. include_guids streams only the products whose IFC "
+        "GlobalId is in the sequence ([] = every product, so existing callers are unchanged): it "
+        "builds one branch of a spatial tree without slicing a subset file first. GlobalIds that "
+        "match no body (containers, curve-only axes, ids absent from the file) are reported on "
+        "stderr and skipped; a filter matching NOTHING raises RuntimeError rather than writing an empty "
+        "GLB as if it had succeeded. Products whose body tessellates to nothing are named on "
+        "stderr ([IFC-DROPPED]) and in last_stream_ifc_to_glb_report().");
 
     m.def(
         "last_stream_ifc_to_glb_report",
@@ -7548,7 +7817,7 @@ void cad_module(nb::module_ &m) {
           "Native STEP -> STL/OBJ file: the SAME native reader + parallel tessellation as "
           "stream_step_to_glb, but bakes each instance's world placement and streams triangles straight "
           "to a binary STL (fmt='stl') or Wavefront OBJ (fmt='obj'). Bounded memory; no Python round-trip. "
-          "Returns the triangle count (-1 on I/O error). angular_deg in degrees.");
+          "Returns the triangle count (raises RuntimeError on an I/O error). angular_deg in degrees.");
 
 #ifndef __EMSCRIPTEN__
     m.def("glb_diff", &glb_diff_impl, "scene_path"_a, "ref_path"_a, "mode"_a = "nameThenCentroid", "tol"_a = 1e-3,
@@ -7565,7 +7834,7 @@ void cad_module(nb::module_ &m) {
           "angular_deg"_a = 20.0, "meshopt"_a = false,
           "Single-threaded, mmap-free STEP -> GLB (the no-pyodide wasm/OPFS core, callable natively as a "
           "parity oracle): from_file_pread scan + serial resolve/tessellate/spill + merge, NO std::thread "
-          "and NO mmap. Returns the triangle count (-1 on I/O error).");
+          "and NO mmap. Returns the triangle count (raises RuntimeError on an I/O error).");
 
     m.def("stream_step_to_ngeom", &stream_step_to_ngeom_impl, "path"_a,
           "Read a STEP file with the native C++ reader (no OCC, no Python) and return "
@@ -7620,10 +7889,11 @@ void cad_module(nb::module_ &m) {
           "compiled pass runs in the browser (embind), so a joint found in one place is the same "
           "joint -- and the same id -- in the other.");
 
-    m.def("scan_ifc_members_to_jsonl", &adacpp::ifc_read::write_members_jsonl, "ifc_path"_a, "out_path"_a,
+    m.def("scan_ifc_members_to_jsonl", &scan_ifc_members_to_jsonl_impl, "ifc_path"_a, "out_path"_a,
           "The same scan as `IfcMemberScan`, written to a file as JSONL -- one JSON object per "
           "member, after a header line naming the schema and the source's unit scale. Returns the "
-          "number of members written. This is the form the BROWSER gets (embind `scanMembers`), "
+          "number of members written (raises RuntimeError if the output cannot be opened). This is the form the "
+          "BROWSER gets (embind `scanMembers`), "
           "exposed here too so the two builds can be held to the same bytes and so a server can "
           "hand a client a scan it has already done.");
 
@@ -7700,9 +7970,11 @@ void cad_module(nb::module_ &m) {
           "vertex_count"_a,
           "EXT_meshopt_compression: encode an index sequence (count uint32 indices; order-preserving).");
     m.def("meshopt_decode_vertex_buffer", &meshopt_decode_vertex_buffer_impl, "data"_a, "count"_a, "stride"_a,
-          "Decode a meshopt vertex buffer back to count x stride raw bytes.");
+          "Decode a meshopt vertex buffer back to count x stride raw bytes. Raises ValueError when the "
+          "data does not decode or stride is not a multiple of 4 in 4..256.");
     m.def("meshopt_decode_index_sequence", &meshopt_decode_index_sequence_impl, "data"_a, "count"_a, "index_size"_a,
-          "Decode a meshopt index sequence back to count indices of index_size (2/4) bytes.");
+          "Decode a meshopt index sequence back to count indices of index_size (2/4) bytes. Raises "
+          "ValueError when the data does not decode or index_size is not 2 or 4.");
 
     m.def("tessellate_box", &tessellate_box_impl, "dx"_a, "dy"_a, "dz"_a,
           "Convenience: build a box and tessellate it in one call.");
@@ -8286,6 +8558,16 @@ void cad_module(nb::module_ &m) {
           "ordered edge pcurves). Reverse of build_advanced_face_bspline; ports "
           "occ_face_to_ada_face so the SAT/STEP face round-trip runs on adacpp.");
 
+    m.def(
+        "decompose_face", [](const ShapeHandle &sh) { return adacpp::face_decompose::decompose_face(sh.topods()); },
+        "face"_a,
+        "Decompose any face (plane, cylinder, cone, sphere, torus, B-spline; other surfaces as a "
+        "converted B-spline) into DecomposedFace: the surface with its data, and each wire (outer "
+        "first) in traversal order, each edge with its 3D curve (line / circle / ellipse / bspline), "
+        "t_start/t_end on that curve in traversal order (t_start > t_end for an edge run against its "
+        "curve), and its pcurve with the pcurve's sense relative to the 3D curve. Raises ValueError "
+        "when the shape holds no face.");
+
     m.def("extrude_face_along_normal", &extrude_face_along_normal_impl, "face"_a, "thickness"_a,
           "Prism-extrude a face by `thickness` along its surface normal (PlateCurved "
           "thickness). Returns the bare face on thickness 0 / undefined normal / failure.");
@@ -8450,10 +8732,15 @@ void cad_module(nb::module_ &m) {
 
     m.def("imprint_planar_faces", &imprint_planar_faces_impl, "outlines"_a,
           "imprint_curves"_a = std::vector<std::vector<std::array<double, 3>>>(), "tolerance"_a = 1e-6,
+          "reuse_outline_edges"_a = true,
           "General-Fuse planar outlines against each other and against imprint_curves "
           "(e.g. beam axes), returning the merged topology as plain data: welded "
           "vertices, shared edges, per-face loops, and sources mapping each input "
-          "outline to the faces it became. Ports adapy OccBackend.imprint_planar_faces.");
+          "outline to the faces it became. Ports adapy OccBackend.imprint_planar_faces. With "
+          "reuse_outline_edges (the default) a curve segment that runs exactly along outline edges, "
+          "corner to corner, is not fused as an edge of its own but reported as the edges those "
+          "outline edges became: the same result, without the fuse's most expensive case. False "
+          "fuses every segment, as a reference.");
 
     nb::class_<CurvedImprintResult>(m, "CurvedImprint")
         // Read-only: this is a report, and a caller that could edit it would be

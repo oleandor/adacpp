@@ -1,6 +1,57 @@
 # CHANGELOG
 
 
+## v0.62.0 (2026-12-21)
+
+### Features
+
+- **cad**: Decompose_face returns any face's surface, ordered wires, 3D edge curves and pcurve
+  senses ([#120](https://github.com/Krande/adacpp/pull/120),
+  [`5031973`](https://github.com/Krande/adacpp/commit/503197328c303f379f2ce0a504f44b8179413832))
+
+
+## v0.61.1 (2026-12-19)
+
+### Bug Fixes
+
+- One bounds-checked GLB reader for diff and clash, and imprint_planar_faces no longer fuses axes
+  that lie on outline edges ([#119](https://github.com/Krande/adacpp/pull/119),
+  [`9f82792`](https://github.com/Krande/adacpp/commit/9f827923fe758fb9a05dd62acede5ed5cdcb6286))
+
+
+## v0.61.0 (2026-12-18)
+
+### Chores
+
+- **tests**: Remove redundant Python tests and merge duplicates
+  ([#118](https://github.com/Krande/adacpp/pull/118),
+  [`110fe5a`](https://github.com/Krande/adacpp/commit/110fe5aa6d105e34f2d8497d65f8519d012ce819))
+
+### Features
+
+- **render**: Leave out feature edges whose faces are under a pixel wide
+  ([#117](https://github.com/Krande/adacpp/pull/117),
+  [`784d998`](https://github.com/Krande/adacpp/commit/784d998d1eeb80ad681b5f08b39e7b78a29fcdce))
+
+
+## v0.60.1 (2026-12-18)
+
+### Bug Fixes
+
+- GLB reader bounds checks, wasm exceptions in every embind module, converters raise with a reason
+  ([#116](https://github.com/Krande/adacpp/pull/116),
+  [`c287051`](https://github.com/Krande/adacpp/commit/c28705186c9389c4fd0b8ba892da9063cde6bf39))
+
+
+## v0.60.0 (2026-12-18)
+
+### Features
+
+- **render**: Load GLBs off the drawing thread with a prepare/commit split, cull and simplify line
+  overlays ([#115](https://github.com/Krande/adacpp/pull/115),
+  [`cf13499`](https://github.com/Krande/adacpp/commit/cf1349943caaa25da35bc8e2d064a512eaebc795))
+
+
 ## v0.59.0 (2026-12-16)
 
 ### Features
