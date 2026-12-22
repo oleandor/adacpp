@@ -36,9 +36,20 @@ struct OceanScene {
     WGPUTextureView color = nullptr;
     WGPUTextureView depth = nullptr;
     uint64_t generation = 0;
-    std::array<float, 16> clip_to_rel{}; // NDC -> world position relative to the camera's
-    std::array<float, 3> forward{};      // the view direction (unit), world
+};
+
+// The frame's camera, and where the seabed and the cutaway stand for it.
+struct OceanView {
+    std::array<float, 3> eye{};
+    std::array<float, 3> forward{0, 0, -1}; // the view direction (unit), world
     bool ortho = false;
+    std::array<float, 16> clip_to_rel{}; // NDC -> world position relative to the camera's
+    float half_height = 1.0f;            // of the view: metres (orthographic), or per metre of distance
+    float half_width = 1.0f;
+    float pixels = 1.0f;           // the target's height
+    std::array<float, 2> middle{}; // the model's, world xy
+    float seabed_z = 0.0f;         // fx::ocean_seabed_z()
+    std::array<float, 4> cut{};    // fx::ocean_cut_plane()
 };
 
 class Ocean {
@@ -63,19 +74,34 @@ public:
     // Runs this frame's spectrum evolution + inverse FFT, and writes the uniform draw() will use (cheap
     // enough to call every frame the ocean is on; does nothing when it is not, besides remembering the sun
     // for the next time it is). Call once per render(), before the pass that draws the surface, once
-    // `cam_pos` (the frame's camera position) is known. `sun_elevation`/`sun_azimuth` are AppearanceDesc's
+    // `view` (the frame's camera) is known. `sun_elevation`/`sun_azimuth` are AppearanceDesc's
     // own (radians, the same convention fx::ocean_sun_direction takes): kept in step with the model/sky's
     // own sun every frame, cheaply, rather than a separate setter only Visualize's own appearance changes
     // would remember to call.
-    void simulate(WGPUCommandEncoder enc, double time, const std::array<float, 3> &cam_pos,
-                  float sun_elevation = 0.6458f, float sun_azimuth = 0.9f);
+    void simulate(WGPUCommandEncoder enc, double time, const OceanView &view, float sun_elevation = 0.6458f,
+                  float sun_azimuth = 0.9f);
 
-    // Draws the surface into the pass already open: sets bind groups 0 (frame, `frame_bind`), 1 (the
-    // ocean's own data), 2 (environment, `env_bind` -- the SAME slot and bind group object the main
-    // pipeline uses at group 2, set once for the whole frame and never re-set per draw, so this leaves it
-    // exactly as it found it) and 3 (`scene` and `reflection`, the ocean's own). The pass is one of its own,
-    // between the opaque model and everything drawn after the water: it samples what that model left in
-    // `scene`, so neither texture may be written in it (the depth attachment is read-only).
+    // What stands on the seabed, for the hollows and the dark contact around it: the caller draws the model's
+    // slice at the seabed from straight above into footprint_target() (a kFootprintSize square of 32-bit float
+    // depth; 1 = nothing there), and this spreads it into the mask the seabed reads. The square covers `size`
+    // metres from (min_x, min_y); size 0 = nothing stands there. Kept until the next call.
+    static constexpr uint32_t kFootprintSize = 512;
+    WGPUTextureView footprint_target() const;
+    void encode_footprint(WGPUCommandEncoder enc, float min_x, float min_y, float size);
+
+    // The seabed (and the ground, where the cutaway opens it), into the pass that draws the opaque model, after
+    // it: it writes depth like the rest of that model. Sets bind groups 0 to 2 and leaves 3 alone. Does nothing
+    // when there is none, or when no light would come back from it through the water.
+    void draw_seabed(WGPURenderPassEncoder pass, WGPUBindGroup frame_bind, WGPUBindGroup env_bind,
+                     WGPUTextureFormat color_format, WGPUTextureFormat depth_format, uint32_t sample_count);
+    bool seabed_drawn() const;
+
+    // Draws the surface, and after it the water behind the cutaway's face or around a camera that is in it, into the
+    // pass already open: sets bind groups 0 (frame, `frame_bind`), 1 (the ocean's own data), 2 (environment, `env_bind`
+    // -- the SAME slot and bind group object the main pipeline uses at group 2, set once for the whole frame and never
+    // re-set per draw, so this leaves it exactly as it found it) and 3 (`scene` and `reflection`, the ocean's own). The
+    // pass is one of its own, between the opaque model and everything drawn after the water: it samples what that model
+    // left in `scene`, so neither texture may be written in it (the depth attachment is read-only).
     void draw(WGPURenderPassEncoder pass, WGPUBindGroup frame_bind, WGPUBindGroup env_bind,
               WGPUTextureFormat color_format, WGPUTextureFormat depth_format, uint32_t sample_count,
               const OceanScene &scene, const OceanReflection &reflection = {});

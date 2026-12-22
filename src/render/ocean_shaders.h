@@ -405,7 +405,7 @@ struct Frame {
 const PI: f32 = 3.14159265358979;
 
 struct OceanU {
-  center:    vec4<f32>,  // camera-snapped grid centre.xy, level_z, time
+  center:    vec4<f32>,  // grid centre.xy, level_z, time
   windDir:   vec4<f32>,  // wind direction (unit, world xy), swell direction (unit, world xy)
   water:     vec4<f32>,  // water_color.rgb, opacity
   cascL:     array<vec4<f32>, 2>,
@@ -413,6 +413,13 @@ struct OceanU {
   misc:      vec4<f32>,  // cascades, radius, unresolved roughness, foam_gain
   sun:       vec4<f32>,  // fx::ocean_sun_direction(), world xyz (unit), w unused
   ext:       vec4<f32>,  // fx::ocean_extinction() (1/m, linear RGB), w: 1 = see-through water
+  cut:       vec4<f32>,  // the cutaway: normal.xy (to the viewer), the camera's distance to it, w: 1 = on
+  bed:       vec4<f32>,  // the seabed's z
+  foot:      vec4<f32>,  // the footprint mask's square: min.xy, 1 / size, w: 1 = there is one
+  grid:      vec4<f32>,  // the drawn grid (grid_mesh()): H, k, k / rings, 2 pi / spokes
+  px:        vec4<f32>,  // a pixel in metres: per metre of distance (perspective), or as it is (orthographic)
+  fwd:       vec4<f32>,  // the view direction (unit), w: 1 = orthographic
+  clip_to_rel: mat4x4<f32>, // NDC -> world, relative to the camera position (so no precision is lost)
 };
 @group(1) @binding(0) var<uniform> U: OceanU;
 @group(1) @binding(1) var dispTex: texture_2d_array<f32>;
@@ -420,6 +427,7 @@ struct OceanU {
 @group(1) @binding(3) var momTex: texture_2d_array<f32>;
 @group(1) @binding(4) var foamTex: texture_2d<f32>;
 @group(1) @binding(5) var sampR: sampler;
+@group(1) @binding(6) var footTex: texture_2d<f32>;
 
 // Image-based lighting (effects_gpu.h's Environment, shared with the main pipeline's group 2 -- the
 // SAME slot number, and the same bind group object; see ocean_gpu.h's constructor comment for why):
@@ -437,9 +445,7 @@ struct OceanU {
 // separate flag. `scene_tex` is the opaque model resolved, `scene_depth` its depth, still multisampled (the
 // ocean pass has that same depth attached read-only).
 struct SceneU {
-  reflect_vp:  mat4x4<f32>,
-  clip_to_rel: mat4x4<f32>,  // NDC -> world, relative to the camera position (so no precision is lost)
-  fwd:         vec4<f32>,    // the view direction (unit), w: 1 = orthographic
+  reflect_vp: mat4x4<f32>,
 };
 @group(3) @binding(0) var<uniform> SC: SceneU;
 @group(3) @binding(1) var reflect_tex: texture_2d<f32>;
@@ -464,10 +470,19 @@ fn to_target(c: vec3<f32>) -> vec3<f32> {
   return select(1.055 * pow(v, vec3<f32>(1.0 / 2.4)) - 0.055, v * 12.92, v <= vec3<f32>(0.0031308));
 }
 
+// The camera's far plane may be close behind the model, but the water and the seabed go on to the horizon: from
+// about there on their depth is BEYOND over the distance ahead (metres), which stays in order, stays over 0 and
+// can be read back.
+const BEYOND: f32 = 1e-4;
+fn ahead(rel: vec3<f32>) -> f32 { return max(dot(rel, U.fwd.xyz), 1.0); }
+
 // Camera-relative world position <-> the main target's uv.
 fn rel_at(uv: vec2<f32>, depth: f32) -> vec3<f32> {
-  let p = SC.clip_to_rel * vec4<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, depth, 1.0);
-  return p.xyz / p.w;
+  let h = U.clip_to_rel * vec4<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, depth, 1.0);
+  let p = h.xyz / h.w;
+  if (depth <= 0.0 || depth > BEYOND || depth * ahead(p) > BEYOND) { return p; }
+  let dist = BEYOND / depth;
+  return select(p * (dist / ahead(p)), p + U.fwd.xyz * (dist - ahead(p)), U.fwd.w > 0.5);
 }
 fn uv_of(rel: vec3<f32>) -> vec2<f32> {
   let c = F.view_proj * vec4<f32>(rel + F.cam_pos.xyz, 1.0);
@@ -485,6 +500,63 @@ fn env_uv(d: vec3<f32>) -> vec2<f32> {
   let e = normalize(vec3<f32>(dot(F.env_rot[0].xyz, d), dot(F.env_rot[1].xyz, d), dot(F.env_rot[2].xyz, d)));
   return vec2<f32>(atan2(e.x, -e.z) / (2.0 * PI) + 0.5, acos(clamp(e.y, -1.0, 1.0)) / PI);
 }
+fn sky_light(n: vec3<f32>) -> vec3<f32> {
+  return textureSampleLevel(env_irr, env_samp, env_uv(n), 0.0).rgb / PI;
+}
+fn sun_light() -> f32 { return max(U.sun.z, 0.0) * 3.0 + 0.3; }
+
+// The colour deep water settles to, seen from above with the surface normal `n`.
+fn water_body(n: vec3<f32>) -> vec3<f32> {
+  let c = U.water.rgb * (sky_light(n) * 1.6 + sun_light() * max(U.sun.z, 0.0) * 0.8);
+  return mix(vec3<f32>(dot(c, vec3<f32>(0.2126, 0.7152, 0.0722))), c, 0.85); // what floats in it is grey
+}
+
+// A camera-relative point's distance to the cutaway plane: > 0 on the viewer's side, where the water is gone.
+fn cut_side(rel: vec3<f32>) -> f32 { return dot(U.cut.xy, rel.xy) + U.cut.z; }
+
+// The view ray through `uv`: where it starts (camera-relative) and its direction.
+struct Ray { o: vec3<f32>, d: vec3<f32> };
+fn view_ray(uv: vec2<f32>) -> Ray {
+  let near = rel_at(uv, 1.0);
+  if (U.fwd.w > 0.5) { return Ray(near, U.fwd.xyz); }
+  return Ray(vec3<f32>(0.0), normalize(near));
+}
+// A pixel's size in metres at the camera-relative point `rel`.
+fn pixel_at(rel: vec3<f32>) -> f32 { return U.px.x * max(dot(rel, U.fwd.xyz), 0.0) + U.px.y; }
+fn depth_of(rel: vec3<f32>) -> f32 {
+  let c = F.view_proj * vec4<f32>(rel + F.cam_pos.xyz, 1.0);
+  return clamp(c.z / max(c.w, 1e-6), BEYOND / ahead(rel), 1.0);
+}
+// An oversized triangle over the whole target.
+fn screen_corner(i: u32) -> vec4<f32> {
+  return vec4<f32>(vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u)) * 2.0 - 1.0, 0.0, 1.0);
+}
+
+// How far apart the drawn grid's vertices stand at `xy`.
+fn grid_cell(xy: vec2<f32>) -> f32 {
+  let r = distance(xy, U.center.xy);
+  return max(U.grid.z * sqrt(U.grid.x * U.grid.x + r * r), U.grid.w * r);
+}
+// The displacement of the surface point that rests at `xy`, summed over the cascades whose waves a grid of
+// `cell` metres can carry: a finer one would only make the vertices jump about as the grid moves.
+fn surface_disp(xy: vec2<f32>, cell: f32) -> vec3<f32> {
+  var d = vec3<f32>(0.0);
+  let n = f32(textureDimensions(dispTex).x);
+  for (var c = 0u; c < {{CASCADES}}u; c++) {
+    var longest = 60.0; // metres: the waves that matter in the first cascade
+    if (c > 0u) { longest = 2.0 * U.cascL[(c - 1u) >> 2u][(c - 1u) & 3u] / n; }
+    let w = 1.0 - smoothstep(0.35 * longest, 0.8 * longest, cell);
+    if (w > 0.0) { d += w * textureSampleLevel(dispTex, sampR, xy * U.cascInvL[c >> 2u][c & 3u], c, 0.0).xyz; }
+  }
+  return d;
+}
+// The height of the surface over its still level above the world point `p`: the point that has moved there.
+fn surface_height(p: vec2<f32>) -> f32 {
+  let cell = grid_cell(p);
+  var d = surface_disp(p, cell);
+  for (var i = 0; i < 3; i++) { d = surface_disp(p - d.xz, cell); }
+  return d.y;
+}
 
 // `world`'s screen-space UV in the mirrored camera's reflection target: standard clip -> NDC -> UV, with
 // the Y flip every renderer needs between NDC (+Y up) and texture space (+V down). `nrm.xy`, scaled down,
@@ -499,8 +571,8 @@ fn reflect_uv(world: vec3<f32>, nrm: vec3<f32>) -> vec2<f32> {
 
 )WGSL";
 
-// The drawn surface: a single camera-centred grid (ocean_gpu.cpp's grid()), warped so vertex density falls
-// off with distance from the camera (a continuous, seamless stand-in for web-ocean's CDLOD quadtree -- see
+// The drawn surface: a single camera-centred polar grid (ocean_gpu.cpp's grid_mesh()), its cells about the
+// same size on the screen near and far (a continuous, seamless stand-in for web-ocean's CDLOD quadtree -- see
 // the Phase 1 notes for why), displaced by summing every cascade's FFT output. Follows kOceanCommonWGSL.
 inline constexpr const char *kOceanSurfaceWGSL = R"WGSL(
 struct VSOut {
@@ -510,12 +582,10 @@ struct VSOut {
   @location(2) height: f32,
 };
 
-@vertex fn vs(@location(0) grid: vec2<f32>) -> VSOut {
-  let xy = grid + U.center.xy;
-  var disp = vec3<f32>(0.0);
-  for (var c = 0u; c < {{CASCADES}}u; c++) {
-    disp += textureSampleLevel(dispTex, sampR, xy * U.cascInvL[c >> 2u][c & 3u], c, 0.0).xyz;
-  }
+// `at`: a direction, and how far out along it (0..1; ocean_gpu.cpp's grid_mesh()).
+@vertex fn vs(@location(0) at: vec3<f32>) -> VSOut {
+  let xy = at.xy * U.grid.x * sinh(U.grid.y * at.z) + U.center.xy;
+  let disp = surface_disp(xy, grid_cell(xy));
   var o: VSOut;
   // world.xy: horizontal + the two horizontal FFT offsets (disp.x, disp.z); world.z: still-water level +
   // the vertical offset (disp.y) -- the one swizzle the simulation's output needs for a z-up world.
@@ -530,6 +600,7 @@ struct VSOut {
   // changes bigger than the camera-height error happened to hide.
   o.rel = world - F.cam_pos.xyz;
   o.pos = F.view_proj * vec4<f32>(world, 1.0);
+  o.pos.z = max(o.pos.z, BEYOND * o.pos.w / ahead(o.rel));
   o.xy = xy;
   o.height = disp.y;
   return o;
@@ -598,12 +669,35 @@ fn see_through(frag: vec4<f32>, s: vec3<f32>, dir: vec3<f32>, sl: vec2<f32>, bod
     veil += vec3<f32>(1.0) - t;
   }
   if (n == 0.0) { return body; }
-  let scene = from_target(textureSampleLevel(scene_tex, clamp_samp, uv, 0.0).rgb);
-  return (scene * trans + body * veil) / n;
+  // The scene there, filtered by hand: the copy is resolved, so a texel on the outline of something in front
+  // of the water holds that colour too, and is left out.
+  let corner = uv * size - 0.5;
+  let f = fract(corner);
+  var scene = vec3<f32>(0.0);
+  var sum = 0.0;
+  for (var j = 0; j < 4; j++) {
+    let o = vec2<i32>(j & 1, j >> 1u);
+    let q = clamp(vec2<i32>(floor(corner)) + o, vec2<i32>(0), vec2<i32>(size) - 1);
+    let w = mix(1.0 - f.x, f.x, f32(o.x)) * mix(1.0 - f.y, f.y, f32(o.y));
+    var clear = w > 0.004;
+    for (var k = 0; k < 4 && clear; k++) { clear = textureLoad(scene_depth, q, k) <= frag.z; }
+    if (clear) {
+      scene += w * from_target(textureLoad(scene_tex, q, 0).rgb);
+      sum += w;
+    }
+  }
+  if (sum == 0.0) { return body; }
+  return (scene / sum * trans + body * veil) / n;
 }
 
-@fragment fn fs(in: VSOut) -> @location(0) vec4<f32> {
+@fragment fn fs(in: VSOut, @builtin(front_facing) from_above: bool) -> @location(0) vec4<f32> {
   let xy = in.xy;
+  // The cutaway takes the surface away on the viewer's side. From below it is the volume (kOceanVolumeWGSL)
+  // that shows it, except in the one view that has none: orthographic, not cut.
+  let side = cut_side(in.rel);
+  let edge = clamp(0.5 - side / max(fwidth(side), 1e-5), 0.0, 1.0);
+  if (U.cut.w > 0.5 && edge <= 0.0) { discard; }
+  if (!from_above && !(U.fwd.w > 0.5 && U.cut.w < 0.5)) { discard; }
   var s = vec2<f32>(0.0);
   var jxx = 0.0; var jzz = 0.0; var jxz = 0.0;
   var cov = vec3<f32>(0.0);
@@ -617,7 +711,7 @@ fn see_through(frag: vec4<f32>, s: vec3<f32>, dir: vec3<f32>, sl: vec2<f32>, bod
     cov += vec3<f32>(max(mv.x - dv.x * dv.x, 0.0), max(mv.y - dv.y * dv.y, 0.0), mv.z - dv.x * dv.y);
   }
   let dist = length(in.rel);
-  let V = select(-in.rel / max(dist, 1e-6), -SC.fwd.xyz, SC.fwd.w > 0.5);
+  let V = select(-in.rel / max(dist, 1e-6), -U.fwd.xyz, U.fwd.w > 0.5);
   let Ld = U.sun.xyz;
 
   let unres = U.misc.z + 0.0035 * smoothstep(30.0, 500.0, dist);
@@ -629,9 +723,8 @@ fn see_through(frag: vec4<f32>, s: vec3<f32>, dir: vec3<f32>, sl: vec2<f32>, bod
   let nrm = normalize(vec3<f32>(-sl.x, -sl.y, 1.0));
   let J = (1.0 + jxx) * (1.0 + jzz) - jxz * jxz;
 
-  let sunE = max(Ld.z, 0.0) * 3.0 + 0.3;
-  let skyUp = textureSampleLevel(env_spec, env_samp, env_uv(vec3<f32>(0.0, 0.0, 1.0)), 0.0).rgb;
-  let skyN = textureSampleLevel(env_irr, env_samp, env_uv(nrm), 0.0).rgb / PI;
+  let sunE = sun_light();
+  let skyN = sky_light(nrm);
 
   // Sun glitter: an isotropic Gaussian slope distribution (Cook-Torrance with a Beckmann-style D term from
   // the same slope covariance the shading uses, not a separate anisotropic fit).
@@ -658,7 +751,7 @@ fn see_through(frag: vec4<f32>, s: vec3<f32>, dir: vec3<f32>, sl: vec2<f32>, bod
   let refl = mix(skyRefl, from_target(sceneRefl.rgb), sceneRefl.a);
   let Fr = fresnelWater(max(dot(nrm, V), 0.0));
 
-  var body = U.water.rgb * (skyN * 1.6 + sunE * max(Ld.z, 0.0) * 0.8);
+  var body = water_body(nrm);
 
   // Foam: instantaneous crest breaking from the Jacobian fold (no persistent clipmap -- Phase 1 drops
   // web-ocean's advected, temporally-decaying foam; see the hand-back notes), broken up by the noise
@@ -682,7 +775,357 @@ fn see_through(frag: vec4<f32>, s: vec3<f32>, dir: vec3<f32>, sl: vec2<f32>, bod
   // distance absorption; see the hand-back notes on the Phase 2 depth-aware version).
   let hz = exp(-dist / 4000.0);
   col = mix(U.water.rgb, col, clamp(hz + 0.4, 0.0, 1.0));
-  return vec4<f32>(to_target(col), U.water.a);
+  return vec4<f32>(to_target(col), U.water.a * select(1.0, edge, U.cut.w > 0.5));
+}
+)WGSL";
+
+// The water as a volume, for whoever looks into it from the side or from inside: a fullscreen triangle after
+// the surface, in the same pass. The view ray enters at the cutaway's face, or starts at a camera that is
+// under water, and ends at the scene behind it or at the surface seen from below; what it ends at is faded
+// into the light the water itself scatters on the way, which gets less with depth. The face is put at its own
+// depth, so what stands in front of it hides it. Follows kOceanCommonWGSL.
+inline constexpr const char *kOceanVolumeWGSL = R"WGSL(
+struct VOut {
+  @builtin(position) pos: vec4<f32>,
+  @location(0) @interpolate(flat) under: f32, // 1: the camera is in the water
+};
+struct FOut { @location(0) color: vec4<f32>, @builtin(frag_depth) depth: f32 };
+
+@vertex fn vs(@builtin(vertex_index) i: u32) -> VOut {
+  var o: VOut;
+  o.pos = screen_corner(i);
+  o.under = 0.0;
+  if (U.cut.w < 0.5) {
+    if (F.cam_pos.z < U.center.z + surface_height(F.cam_pos.xy)) { o.under = 1.0; }
+    else { o.pos = vec4<f32>(2.0, 2.0, 2.0, 1.0); } // in the air, and nothing cut open: nothing to draw
+  }
+  return o;
+}
+
+// The water's extinction (1/m): less for an eye in the water, which gets used to it -- with what is right for
+// one that looks in from outside, a diver's view shows little but fog.
+var<private> ext: vec3<f32>;
+
+fn transmission(len: f32, drop: f32) -> vec3<f32> { return exp(-ext * (len + DOWN * max(drop, 0.0))); }
+
+// The light scattered towards the eye over `len` metres along `dir`, from `drop` metres under the surface on:
+// most of it from above, where the light comes from.
+fn scattered(body: vec3<f32>, drop: f32, dir: vec3<f32>, len: f32) -> vec3<f32> {
+  let k = 1.0 - DOWN * dir.z; // the way back to the eye, and the change in the daylight down to it
+  return body * exp(0.5 * dir.z) * transmission(0.0, drop) * (vec3<f32>(1.0) - exp(-ext * k * len)) / k;
+}
+
+// What a ray from `s` along `dir` meets of the drawn scene under water, as far as the scene copy shows it (a: 1
+// when it does): the members mirrored in the surface above them.
+fn mirrored_scene(s: vec3<f32>, dir: vec3<f32>, body: vec3<f32>, noise: f32) -> vec4<f32> {
+  let size = vec2<f32>(textureDimensions(scene_depth));
+  var t = 0.15 + 0.35 * noise;
+  var stride = 0.35;
+  for (var i = 0; i < 28; i++) {
+    let q = s + dir * t;
+    let uv = uv_of(q);
+    if (any(uv <= vec2<f32>(0.0)) || any(uv >= vec2<f32>(1.0)) || dot(q, U.fwd.xyz) <= 0.0) { break; }
+    let xy = vec2<i32>(uv * size);
+    let d = textureLoad(scene_depth, xy, 0);
+    if (d > 0.0) {
+      let behind = dot(q - rel_at(uv, d), U.fwd.xyz);
+      if (behind > 0.0 && behind < 1.0 + 1.5 * stride) {
+        let drop = max(U.center.z - F.cam_pos.z - q.z, 0.0);
+        let c = from_target(textureLoad(scene_tex, xy, 0).rgb) * transmission(t, drop) + scattered(body, 0.0, dir, t);
+        return vec4<f32>(c, 1.0);
+      }
+    }
+    t += stride;
+    stride *= 1.09;
+  }
+  return vec4<f32>(0.0);
+}
+
+// The surface from below at `s` (camera-relative): the sky squeezed into a bright round window overhead, the
+// water and what stands in it mirrored outside that. Into under_open, and into under_over with `scene`, what
+// stands over the water there, in the window.
+var<private> under_open: vec3<f32>;
+var<private> under_over: vec3<f32>;
+fn underside(s: vec3<f32>, dir: vec3<f32>, body: vec3<f32>, scene: vec3<f32>, noise: f32) {
+  let xy = s.xy + F.cam_pos.xy;
+  var sl = vec2<f32>(0.0);
+  for (var c = 0u; c < {{CASCADES}}u; c++) {
+    sl += textureSampleLevel(derivTex, sampR, xy * U.cascInvL[c >> 2u][c & 3u], c, 0.0).xy;
+  }
+  let n = normalize(vec3<f32>(-sl * exp(-length(s) / 150.0), 1.0));
+  let down = reflect(dir, -n);
+  let member = mirrored_scene(s, down, body, noise);
+  let mirrored = mix(scattered(body, 0.0, down, FAR), member.rgb, member.a);
+  let out = refract(dir, -n, 1.0 / WATER_ETA);
+  under_open = mirrored;
+  under_over = mirrored;
+  if (dot(out, out) < 0.5) { return; }
+  let c = 1.0 - clamp(dot(out, n), 0.0, 1.0);
+  let fr = 0.02 + 0.98 * c * c * c * c * c;
+  var sky = textureSampleLevel(env_spec, env_samp, env_uv(vec3<f32>(out.xy, max(out.z, 0.02))), 0.0).rgb;
+  sky += vec3<f32>(1.0, 0.95, 0.85) * sun_light() * pow(max(dot(out, U.sun.xyz), 0.0), 300.0) * step(0.0, U.sun.z);
+  under_open = mix(sky, mirrored, fr);
+  under_over = mix(scene, mirrored, fr);
+}
+
+@fragment fn fs(in: VOut) -> FOut {
+  let size = vec2<f32>(textureDimensions(scene_depth));
+  let uv = in.pos.xy / size;
+  let ray = view_ray(uv);
+  let dir = ray.d;
+  let level = U.center.z - F.cam_pos.z; // camera-relative, as every point here
+  let body = water_body(vec3<f32>(0.0, 0.0, 1.0));
+  ext = U.ext.rgb * mix(1.0, 0.55, in.under);
+  let grain = fract(52.9829189 * fract(dot(in.pos.xy, vec2<f32>(0.06711056, 0.00583715))));
+  var p = vec3<f32>(0.0);
+  var cover = 1.0;
+  var rim = 0.0;
+  var out: FOut;
+  out.depth = 1.0;
+  if (in.under < 0.5) {
+    let toward = dot(U.cut.xy, dir.xy);
+    if (toward > -1e-5) { discard; }
+    let t = -cut_side(ray.o) / min(toward, -1e-5);
+    if (t <= 0.0) { discard; }
+    p = ray.o + dir * t;
+    let px = pixel_at(p) / max(length(dir.xy), 0.2);
+    let below = level + surface_height(p.xy + F.cam_pos.xy) - p.z;
+    cover = clamp(below / px + 0.5, 0.0, 1.0);
+    if (cover <= 0.0 || p.z + F.cam_pos.z < U.bed.x) { discard; }
+    let w = max(0.07, 1.5 * px);
+    rim = 1.0 - smoothstep(0.5 * w, w, below);
+    out.depth = depth_of(p);
+  }
+
+  // Where the ray comes up through the surface, if it does.
+  var up_at = FAR;
+  if (dir.z > 1e-3) {
+    up_at = max((level - p.z) / dir.z, 0.0);
+    if (up_at < 400.0) {
+      for (var i = 0; i < 5; i++) {
+        let q = p + dir * up_at;
+        up_at = max(up_at + 0.7 * (level + surface_height(q.xy + F.cam_pos.xy) - q.z) / max(dir.z, 0.25), 0.0);
+      }
+    }
+  }
+
+  // The scene copy is resolved: on the outline of something in front of the face it holds that colour too, so
+  // it is read one pixel over there.
+  let here = vec2<i32>(in.pos.xy);
+  var at = here;
+  var steps = array<vec2<i32>, 5>(vec2<i32>(0, 0), vec2<i32>(1, 0), vec2<i32>(-1, 0), vec2<i32>(0, 1), vec2<i32>(0, -1));
+  for (var j = 0; j < 5; j++) {
+    let xy = clamp(here + steps[j], vec2<i32>(0), vec2<i32>(size) - 1);
+    var clear = true;
+    for (var k = 0; k < 4; k++) { clear = clear && textureLoad(scene_depth, xy, k) <= out.depth; }
+    if (clear) { at = xy; break; }
+  }
+  let scene = from_target(textureLoad(scene_tex, at, 0).rgb);
+  let drop = level - p.z;
+  var col = vec3<f32>(0.0);
+  // The surface from below, once for the pixel: with nothing over the water, and with the scene there.
+  var open = vec3<f32>(0.0);
+  var over = vec3<f32>(0.0);
+  if (up_at < FAR) {
+    let fade = transmission(up_at, 0.0);
+    if (max(fade.r, max(fade.g, fade.b)) > 0.004) {
+      underside(p + dir * up_at, dir, body, scene, grain);
+      open = under_open * fade;
+      over = under_over * fade;
+    }
+  }
+  for (var k = 0; k < 4; k++) {
+    let d = textureLoad(scene_depth, at, k);
+    var to = FAR;
+    if (d > 0.0) { to = max(dot(rel_at(uv, d) - p, dir), 0.0); }
+    let len = min(to, up_at);
+    col += scattered(body, drop, dir, len);
+    if (to < up_at) {
+      col += scene * transmission(len, drop - dir.z * len);
+    } else {
+      col += select(open, over, d > 0.0);
+    }
+  }
+  col = col / 4.0 * (1.0 + 0.02 * (grain - 0.5)); // the grain hides the steps of an 8-bit gradient
+  col += rim * 0.6 * (sky_light(vec3<f32>(0.0, 0.0, 1.0)) * 0.9 + 0.12 * sun_light());
+  out.color = vec4<f32>(to_target(col), cover * U.water.a);
+  return out;
+}
+)WGSL";
+
+// The seabed, drawn with the opaque model (it writes depth, so the water shows it like everything else that
+// stands in it): a fullscreen triangle whose view ray meets the sand floor, or the face of the ground where
+// the cutaway opens it. The sand is ripples and patches of value noise, hollowed around the members that stand
+// in it (footTex), with the light the waves focus moving over it in shallow water. Follows kOceanCommonWGSL
+// (it reads no group 3: that is the drawn scene, which it is part of).
+inline constexpr const char *kOceanSeabedWGSL = R"WGSL(
+struct FOut { @location(0) color: vec4<f32>, @builtin(frag_depth) depth: f32 };
+
+@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> { return screen_corner(i); }
+
+fn hash(c: vec2<i32>) -> f32 {
+  var h = bitcast<u32>(c.x) * 0x8da6b343u + bitcast<u32>(c.y) * 0xd8163841u;
+  h = (h ^ (h >> 15u)) * 0x2c1b3c6du;
+  h = (h ^ (h >> 12u)) * 0x297a2d39u;
+  return f32((h ^ (h >> 15u)) & 0xffffffu) / 16777215.0;
+}
+fn noise(p: vec2<f32>) -> f32 {
+  let i = vec2<i32>(floor(p));
+  let f = fract(p);
+  let u = f * f * (3.0 - 2.0 * f);
+  return mix(mix(hash(i), hash(i + vec2<i32>(1, 0)), u.x),
+             mix(hash(i + vec2<i32>(0, 1)), hash(i + vec2<i32>(1, 1)), u.x), u.y);
+}
+// Detail `size` metres across, faded out before it gets smaller than two pixels of `fp` metres.
+fn seen(size: f32, fp: f32) -> f32 { return 1.0 - smoothstep(0.25 * size, 0.6 * size, fp); }
+fn fbm(p: vec2<f32>, size: f32, fp: f32) -> f32 {
+  var s = 0.0;
+  var a = 0.5;
+  var q = p / size;
+  var l = size;
+  for (var i = 0; i < 4; i++) {
+    s += a * mix(0.5, noise(q), seen(l, fp));
+    q = mat2x2<f32>(1.6, 1.2, -1.2, 1.6) * q + 17.3;
+    a *= 0.5;
+    l *= 0.5;
+  }
+  return s / 0.9375;
+}
+
+// How much stands around `xy` on the seabed: x close by (contact), y in a wide ring (the scour hole).
+fn footprint(xy: vec2<f32>) -> vec2<f32> {
+  let uv = (xy - U.foot.xy) * U.foot.z;
+  if (U.foot.w < 0.5 || any(uv <= vec2<f32>(0.0)) || any(uv >= vec2<f32>(1.0))) { return vec2<f32>(0.0); }
+  return textureSampleLevel(footTex, sampR, vec2<f32>(uv.x, 1.0 - uv.y), 0.0).rg; // drawn with +y up
+}
+
+// The sand's height at `p` (metres; its slope is what shows).
+fn sand(p: vec2<f32>, fp: f32) -> f32 {
+  let along = U.windDir.xy;
+  let q = vec2<f32>(dot(p, along), dot(p, vec2<f32>(-along.y, along.x)));
+  let warp = noise(q * 0.21) * 5.0 + noise(q * 0.9 + 9.1) * 1.1;
+  var h = 0.22 * noise(p * 0.09) + 0.06 * noise(p * 0.45);
+  h += 0.05 * sin(q.x * 1.5 + warp * 1.7 + 0.25 * sin(q.y * 0.4)) * seen(4.0, fp);
+  let small = sin(q.x * 13.0 + warp * 7.0 + 0.6 * sin(q.y * 1.7));
+  h += 0.011 * (small + 0.35 * small * small) * seen(0.45, fp) * (0.35 + 0.65 * noise(q * 0.3 + 4.0));
+  return h - 0.4 * footprint(p).y;
+}
+
+// Light focused by the waves above: the bright net where two drifting ridge patterns meet.
+fn caustic(p: vec2<f32>, t: f32) -> f32 {
+  let w = vec2<f32>(noise(p * 0.7 + t * 0.21), noise(p * 0.7 + 31.0 - t * 0.17)) * 1.5;
+  let a = 1.0 - abs(2.0 * noise(p * 0.85 + w + vec2<f32>(t * 0.33, 0.0)) - 1.0);
+  let b = 1.0 - abs(2.0 * noise(p * 1.15 - w + vec2<f32>(5.0, -t * 0.29)) - 1.0);
+  return pow(min(a, b), 5.0) * 2.4;
+}
+
+fn floor_color(p: vec3<f32>, fp: f32) -> vec3<f32> {
+  let e = max(0.03, 0.5 * fp);
+  let h = sand(p.xy, fp);
+  let g = vec2<f32>(sand(p.xy + vec2<f32>(e, 0.0), fp) - h, sand(p.xy + vec2<f32>(0.0, e), fp) - h) / e;
+  let n = normalize(vec3<f32>(-g * 1.6, 1.0));
+  let foot = footprint(p.xy);
+  let patches = fbm(p.xy, 14.0, fp);
+  let grain = mix(0.5, noise(p.xy * 9.0), seen(0.11, fp));
+  var alb = mix(vec3<f32>(0.30, 0.245, 0.165), vec3<f32>(0.47, 0.40, 0.285), smoothstep(0.25, 0.75, patches));
+  alb *= 0.86 + 0.28 * grain;
+  alb *= (1.0 - 0.25 * foot.y) * (1.0 - 0.45 * foot.x);
+  let deep = max(U.center.z - p.z, 0.0);
+  let net = caustic(p.xy, U.center.w) * exp(-deep / 9.0) * seen(1.2, fp);
+  let sun = sun_light() * max(dot(n, normalize(U.sun.xyz + vec3<f32>(0.0, 0.0, 0.6))), 0.0) * 0.45;
+  return alb * (sun * (1.0 + net) + sky_light(n) * 1.1);
+}
+
+// The ground cut open, `under` metres below the seabed: sand, then layers of silt and clay, dark further down.
+fn ground_color(p: vec3<f32>, under: f32, px: f32) -> vec3<f32> {
+  let q = vec2<f32>(dot(p.xy, vec2<f32>(-U.cut.y, U.cut.x)), p.z);
+  let bend = 0.7 * noise(vec2<f32>(q.x * 0.05 + 3.0, 3.0)) + 0.15 * noise(vec2<f32>(q.x * 0.4, 0.0));
+  let d = under + bend * 2.0 * smoothstep(0.0, 2.0, under);
+  let band = mix(0.5, noise(vec2<f32>(d * 0.9, 1.5)), 0.7) + 0.25 * (noise(vec2<f32>(d * 3.7, 7.5)) - 0.5) * seen(0.3, px);
+  var alb = mix(vec3<f32>(0.17, 0.125, 0.08), vec3<f32>(0.33, 0.25, 0.16), band);
+  alb = mix(vec3<f32>(0.40, 0.33, 0.225), alb, smoothstep(0.25, 1.1, under + 0.5 * bend));
+  alb *= 0.8 + 0.4 * fbm(q, 1.2, px);
+  // Pebbles: one in every few cells, somewhere in it.
+  let cell = q * vec2<f32>(2.6, 3.4);
+  let id = vec2<i32>(floor(cell));
+  let r = 0.07 + 0.2 * hash(id + 41);
+  let off = fract(cell) - vec2<f32>(0.3 + 0.4 * hash(id), 0.3 + 0.4 * hash(id + 17));
+  let stone = (1.0 - smoothstep(0.7 * r, r, length(off))) * step(0.62, hash(id + 71)) * smoothstep(0.7, 1.4, under);
+  alb = mix(alb, vec3<f32>(0.36, 0.30, 0.22), stone * 0.55 * seen(0.35, px));
+  let n = vec3<f32>(U.cut.xy, 0.0);
+  let light = sky_light(normalize(n + vec3<f32>(0.0, 0.0, 0.5))) + sun_light() * (0.12 + 0.2 * max(dot(n, U.sun.xyz), 0.0));
+  return alb * light * mix(0.35, 1.0, exp(-under / 9.0));
+}
+
+@fragment fn fs(@builtin(position) pos: vec4<f32>) -> FOut {
+  let ray = view_ray(pos.xy / F.params.zw);
+  let bed = U.bed.x - F.cam_pos.z;
+  let cutting = U.cut.w > 0.5;
+  var hit = false;
+  var ground = false;
+  var p = vec3<f32>(0.0);
+  if (ray.d.z < -1e-4) {
+    let t = (bed - ray.o.z) / ray.d.z;
+    p = ray.o + ray.d * t;
+    hit = t > 0.0 && !(cutting && cut_side(p) > 0.0);
+  }
+  let toward = dot(U.cut.xy, ray.d.xy);
+  if (!hit && cutting && toward < -1e-5) {
+    let t = -cut_side(ray.o) / toward;
+    p = ray.o + ray.d * t;
+    ground = t > 0.0 && p.z <= bed;
+  }
+  if (!hit && !ground) { discard; }
+  let px = pixel_at(p);
+  let world = p + F.cam_pos.xyz;
+  var col: vec3<f32>;
+  if (ground) {
+    col = ground_color(world, bed - p.z, px / max(-toward, 0.15));
+    // Far down it goes over into the backdrop instead of ending somewhere.
+    let backdrop = textureSampleLevel(env_spec, env_samp, env_uv(ray.d), 0.0).rgb;
+    col = mix(col, backdrop, smoothstep(8.0, 40.0, bed - p.z));
+    // The lip of the seabed, picked out by a light line.
+    let w = max(0.09, 2.5 * px);
+    col = mix(col, vec3<f32>(0.62, 0.54, 0.40) * (sky_light(vec3<f32>(0.0, 0.0, 1.0)) + 0.35 * sun_light()),
+              0.8 * (1.0 - smoothstep(0.4 * w, w, bed - p.z)));
+  } else {
+    col = floor_color(world, px / max(-ray.d.z, 0.05));
+  }
+  var out: FOut;
+  out.color = vec4<f32>(to_target(col), 1.0);
+  out.depth = depth_of(p);
+  return out;
+}
+)WGSL";
+
+// What stands on (or goes through) the seabed, seen from straight above and spread out: the depth map is the
+// model's slice at the seabed (renderer.cpp's encode_ocean_footprint), 1 where there is nothing. r: what is
+// close by (the dark line of contact), g: within the scour hole's few metres.
+inline constexpr const char *kOceanFootprintWGSL = R"WGSL(
+@group(0) @binding(0) var slice: texture_depth_2d;
+@group(0) @binding(1) var dst: texture_storage_2d<rgba8unorm, write>;
+@group(0) @binding(2) var<uniform> P: vec4<f32>; // x: metres per texel of `slice`
+
+fn around(at: vec2<f32>, radius: f32, taps: i32) -> f32 {
+  let size = vec2<i32>(textureDimensions(slice));
+  var s = 0.0;
+  var w = 0.0;
+  for (var i = 0; i < taps; i++) {
+    let r = sqrt((f32(i) + 0.5) / f32(taps));
+    let a = f32(i) * 2.399963;
+    let k = 1.0 - r * r;
+    let q = vec2<i32>(floor(at + vec2<f32>(cos(a), sin(a)) * r * radius));
+    w += k;
+    if (all(q >= vec2<i32>(0)) && all(q < size) && textureLoad(slice, q, 0) < 1.0) { s += k; }
+  }
+  return s / w;
+}
+
+@compute @workgroup_size(8, 8) fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+  let at = (vec2<f32>(id.xy) + 0.5) * vec2<f32>(textureDimensions(slice)) / vec2<f32>(textureDimensions(dst));
+  let near = around(at, max(0.9 / P.x, 1.5), 32);
+  let wide = around(at, max(3.2 / P.x, 3.0), 96);
+  textureStore(dst, id.xy, vec4<f32>(clamp(near * 2.0, 0.0, 1.0), clamp(wide * 5.0, 0.0, 1.0), 0.0, 1.0));
 }
 )WGSL";
 

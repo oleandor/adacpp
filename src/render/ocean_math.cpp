@@ -71,6 +71,10 @@ OceanDesc sanitize_ocean(const OceanDesc &desc) {
     if (d.quality != OceanQuality::Low && d.quality != OceanQuality::High)
         d.quality = OceanQuality::Low;
     d.patch_size = d.patch_size > 1.0f && std::isfinite(d.patch_size) ? d.patch_size : 400.0f;
+    d.water_depth = d.water_depth > 0.0f ? fix(d.water_depth, 0.5f, 5000.0f, 0.0f) : 0.0f;
+    if (d.cutaway_direction != OceanCut::X && d.cutaway_direction != OceanCut::Y)
+        d.cutaway_direction = OceanCut::Camera;
+    d.cutaway_position = fix(d.cutaway_position, -4.0f, 4.0f, 0.0f);
     return d;
 }
 
@@ -83,6 +87,56 @@ std::array<float, 3> ocean_extinction(const OceanDesc &desc) {
     for (int k = 0; k < 3; ++k)
         c[k] = clearest * std::min(0.45f + 0.55f * top / std::max(desc.water_color[k], 1e-4f), 2.6f);
     return c;
+}
+
+float ocean_seabed_z(const OceanDesc &desc, const std::array<float, 6> &bounds) {
+    if (desc.water_depth > 0.0f)
+        return desc.level_z - desc.water_depth;
+    // Less than a couple of metres under water is a floating or a hanging part, not one that stands there.
+    // A little lower than it, so the two are never in the same plane.
+    if (bounds[2] < desc.level_z - 2.0f)
+        return bounds[2] - 0.05f;
+    return desc.level_z - kOceanDefaultDepth;
+}
+
+std::array<float, 4> ocean_cut_plane(const OceanDesc &desc, const std::array<float, 6> &bounds,
+                                     const std::array<float, 3> &eye, const std::array<float, 3> &forward,
+                                     const std::array<float, 3> &up, bool ortho) {
+    const float cx = 0.5f * (bounds[0] + bounds[3]), cy = 0.5f * (bounds[1] + bounds[4]);
+    const float hx = 0.5f * (bounds[3] - bounds[0]), hy = 0.5f * (bounds[4] - bounds[1]);
+    float nx, ny, along;
+    if (desc.cutaway_direction == OceanCut::Camera) {
+        // Away from the viewer: where the camera looks, or, looking straight down (or up), the top (bottom) of
+        // the screen. The two together turn smoothly from one to the other.
+        const float s = forward[2] < 0.0f ? 1.0f : -1.0f;
+        float ax = forward[0] + s * up[0], ay = forward[1] + s * up[1];
+        const float l = std::sqrt(ax * ax + ay * ay);
+        if (l > 1e-4f)
+            ax /= l, ay /= l;
+        else
+            ax = 0.0f, ay = 1.0f;
+        nx = -ax;
+        ny = -ay;
+        along = -desc.cutaway_position;
+    } else {
+        const bool x = desc.cutaway_direction == OceanCut::X;
+        nx = x ? 1.0f : 0.0f;
+        ny = x ? 0.0f : 1.0f;
+        along = desc.cutaway_position;
+    }
+    float c = -(nx * cx + ny * cy + along * (std::fabs(nx) * hx + std::fabs(ny) * hy));
+    if (ortho) {
+        // Every ray runs along `forward`: the viewer is on the side they come from.
+        if (nx * forward[0] + ny * forward[1] > 0.0f)
+            nx = -nx, ny = -ny, c = -c;
+        return {nx, ny, 0.0f, c};
+    }
+    float to_eye = nx * eye[0] + ny * eye[1] + c;
+    if (to_eye < 0.0f && desc.cutaway_direction != OceanCut::Camera)
+        nx = -nx, ny = -ny, c = -c, to_eye = -to_eye;
+    if (to_eye < 2.0f)
+        c += 2.0f - to_eye;
+    return {nx, ny, 0.0f, c};
 }
 
 float jonswap_spectrum(float omega, float omega_peak, float alpha, float gamma) {

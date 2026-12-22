@@ -122,6 +122,7 @@ void add(Renderer &r, const Mesh &m, std::array<float, 4> color, float metal, fl
     d.color = color;
     d.metalness = metal;
     d.roughness = rough;
+    d.flags |= kClipped | kCapped; // for the cutaway that cuts the steel too
     r.set_instance(inst, d);
 }
 
@@ -217,6 +218,11 @@ int main(int argc, char **argv) {
     const Vec boat{24.0f, -30.0f, 9.0f}, boat_at{0.0f, 0.0f, -3.0f};
     const Vec leg{17.0f, -21.0f, 11.0f}, leg_at{8.0f, -8.0f, -3.0f};
     const Vec above{60.0f, -60.0f, 55.0f}, above_at{0.0f, 0.0f, 0.0f};
+    // Looking level into the cutaway, down on it, and from a diver under the surface.
+    const Vec side{6.0f, -52.0f, -9.0f}, side_at{0.0f, 0.0f, -13.0f};
+    const Vec top{28.0f, -42.0f, 30.0f}, top_at{0.0f, 0.0f, -11.0f};
+    const Vec diver{17.0f, -24.0f, -7.0f}, diver_at{0.0f, 0.0f, -13.0f};
+    auto cut = [](OceanDesc &o) { o.cutaway = true; };
     const View views[] = {
         {"off-boat", boat, boat_at, 50, [](OceanDesc &o) { o.enabled = false; }},
         {"boat", boat, boat_at, 50, {}},
@@ -228,6 +234,27 @@ int main(int argc, char **argv) {
         {"leg-murky", leg, leg_at, 50, [](OceanDesc &o) { o.clarity = 8.0f; }},
         {"above", above, above_at, 45, {}},
         {"above-high", above, above_at, 45, [](OceanDesc &o) { o.quality = OceanQuality::High; }},
+        {"cut-side", side, side_at, 50, cut},
+        {"cut-top", top, top_at, 50, cut},
+        {"cut-high", top, top_at, 50,
+         [](OceanDesc &o) {
+             o.cutaway = true;
+             o.quality = OceanQuality::High;
+         }},
+        {"cut-steel", side, side_at, 50,
+         [](OceanDesc &o) {
+             o.cutaway = o.cutaway_steel = true;
+             o.cutaway_position = 0.45f;
+         }},
+        {"cut-x", top, top_at, 50,
+         [](OceanDesc &o) {
+             o.cutaway = true;
+             o.cutaway_direction = OceanCut::X;
+         }},
+        {"diver", diver, diver_at, 60, {}},
+        {"diver-up", diver, {6.0f, -6.0f, 1.0f}, 60, {}},
+        {"diver-nobed", diver, diver_at, 60, [](OceanDesc &o) { o.seabed = false; }},
+        {"boat-nobed", boat, boat_at, 50, [](OceanDesc &o) { o.seabed = false; }},
     };
     try {
         std::filesystem::create_directories(out);

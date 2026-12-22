@@ -102,13 +102,14 @@ std::string expand(const char *tmpl, uint32_t n, uint32_t cascades) {
 struct Tier {
     uint32_t n = 128;
     uint32_t cascades = 3;
-    uint32_t grid_n = 160; // quads per side of the drawn grid (see grid_mesh())
+    uint32_t spokes = 256; // the drawn grid (see grid_mesh())
+    uint32_t rings = 200;
 };
 
 Tier tier_for(OceanQuality q) {
     if (q == OceanQuality::High)
-        return Tier{256, 6, 300};
-    return Tier{128, 3, 160};
+        return Tier{256, 6, 384, 320};
+    return Tier{128, 3, 256, 200};
 }
 
 struct Mesh {
@@ -117,33 +118,27 @@ struct Mesh {
     uint32_t index_count = 0;
 };
 
-// A single camera-centred grid, warped (power kWarp) so vertex density falls off away from the centre: a
-// continuous, seamless stand-in for web-ocean's CDLOD quadtree (see ocean_shaders.h's top comment and the
-// Phase 1 hand-back notes for why a literal port of the quadtree was not attempted). `radius` is the grid's
-// half-extent in world metres; the FFT cascades repeat (see effects.h's OceanDesc::patch_size) well inside
-// it, so the sea still looks continuous to the edge.
-Mesh grid_mesh(WGPUDevice device, WGPUQueue queue, uint32_t grid_n, float radius) {
-    constexpr float kWarp = 2.4f;
-    const uint32_t verts_per_side = grid_n + 1;
-    std::vector<float> verts(size_t(verts_per_side) * verts_per_side * 2);
-    auto warp = [&](uint32_t i) {
-        const float t = (float(i) / float(grid_n)) * 2.0f - 1.0f;
-        const float a = std::pow(std::fabs(t), kWarp);
-        return (t < 0.0f ? -a : a) * radius;
-    };
-    for (uint32_t j = 0; j < verts_per_side; ++j) {
-        const float y = warp(j);
-        for (uint32_t i = 0; i < verts_per_side; ++i) {
-            const size_t idx = (size_t(j) * verts_per_side + i) * 2;
-            verts[idx] = warp(i);
-            verts[idx + 1] = y;
+// A single polar grid around the point of the still water below the camera: a continuous, seamless stand-in
+// for web-ocean's CDLOD quadtree (see ocean_shaders.h's top comment and the Phase 1 hand-back notes for why a
+// literal port of the quadtree was not attempted). A vertex is a direction and u = 0..1 along it; the shader
+// puts it at H sinh(k u), H the camera's height over the water, which makes the cells the same size on the
+// screen near and far. The outermost ring comes first, so the surface is drawn back to front (it writes no
+// depth). The FFT cascades repeat (see effects.h's OceanDesc::patch_size) well inside the grid.
+Mesh grid_mesh(WGPUDevice device, WGPUQueue queue, uint32_t spokes, uint32_t rings) {
+    const uint32_t around = spokes + 1;
+    std::vector<float> verts;
+    verts.reserve(size_t(around) * (rings + 1) * 3);
+    for (uint32_t j = 0; j <= rings; ++j) {
+        for (uint32_t i = 0; i < around; ++i) {
+            const float a = 2.0f * 3.14159265f * float(i % spokes) / float(spokes);
+            verts.insert(verts.end(), {std::cos(a), std::sin(a), float(j) / float(rings)});
         }
     }
     std::vector<uint32_t> idx;
-    idx.reserve(size_t(grid_n) * grid_n * 6);
-    for (uint32_t j = 0; j < grid_n; ++j) {
-        for (uint32_t i = 0; i < grid_n; ++i) {
-            const uint32_t a = j * verts_per_side + i, b = a + 1, c = a + verts_per_side, d = c + 1;
+    idx.reserve(size_t(spokes) * rings * 6);
+    for (uint32_t j = rings; j-- > 0;) {
+        for (uint32_t i = 0; i < spokes; ++i) {
+            const uint32_t a = j * around + i, b = a + 1, c = a + around, d = c + 1; // counter-clockwise from above
             idx.insert(idx.end(), {a, c, b, b, c, d});
         }
     }
@@ -157,10 +152,11 @@ Mesh grid_mesh(WGPUDevice device, WGPUQueue queue, uint32_t grid_n, float radius
 }
 
 constexpr uint32_t kFoamSize = 512;
-constexpr uint32_t kOceanBytes = 160;  // OceanU
-constexpr uint32_t kSceneBytes = 144;  // SceneU
-constexpr float kGridRadius = 3000.0f; // metres; independent of OceanDesc::patch_size (which only sets the
-                                       // simulated tile's repeat distance, not how far the surface is drawn)
+constexpr uint32_t kFootMaskSize = 256;
+constexpr uint32_t kOceanBytes = 320;  // OceanU
+constexpr uint32_t kSceneBytes = 64;   // SceneU
+constexpr float kGridRadius = 3000.0f; // metres, at least; independent of OceanDesc::patch_size (which only
+                                       // sets the simulated tile's repeat distance, not how far it is drawn)
 
 } // namespace
 
@@ -205,6 +201,28 @@ struct Ocean::Impl {
 
     BufferRef ocean_uniform;
     BindGroupRef ocean_bind;
+    OceanView view;
+
+    // The water behind the cutaway's face or around the camera, drawn after the surface with the same layout;
+    // and the seabed, which goes with the opaque model and so has no group 3.
+    RenderPipelineRef volume_pipeline;
+    PipelineLayoutRef seabed_pipeline_layout;
+    RenderPipelineRef seabed_pipeline;
+
+    // The footprint on the seabed (see encode_footprint()).
+    TextureRef foot_slice_tex, foot_tex;
+    TextureViewRef foot_slice_view, foot_view;
+    BufferRef foot_uniform;
+    ComputePipelineRef foot_pl;
+    BindGroupRef foot_bind;
+    float foot_min[2] = {0, 0};
+    float foot_size = 0.0f;
+    static constexpr size_t kFootUniforms = 48; // its place in OceanU, in floats
+    std::array<float, 4> foot_uniforms() const {
+        if (!(foot_size > 0.0f))
+            return {0, 0, 0, 0};
+        return {foot_min[0], foot_min[1], 1.0f / foot_size, 1.0f};
+    }
 
     // The scene the water reflects and looks through (group 3, the ocean's own -- see ocean_gpu.h's
     // OceanReflection / OceanScene and the draw() doc comment). For the reflection `scene_bind` holds the
@@ -246,6 +264,7 @@ struct Ocean::Impl {
         sd.mipmapFilter = WGPUMipmapFilterMode_Linear;
         sim_sampler.reset(wgpuDeviceCreateSampler(device, &sd));
         build_foam();
+        build_footprint();
         build_scene_layout(); // before build_ocean_layout(): the ocean pipeline's layout references it
         build_ocean_layout();
         build_sky_layout();
@@ -308,9 +327,6 @@ struct Ocean::Impl {
     void write_scene(const OceanScene &scene, const OceanReflection &reflection) {
         float f[kSceneBytes / 4] = {};
         std::copy(reflection.view_proj.begin(), reflection.view_proj.end(), f);
-        std::copy(scene.clip_to_rel.begin(), scene.clip_to_rel.end(), f + 16);
-        std::copy(scene.forward.begin(), scene.forward.end(), f + 32);
-        f[35] = scene.ortho ? 1.0f : 0.0f;
         wgpuQueueWriteBuffer(queue, scene_uniform.get(), 0, f, sizeof(f));
 
         const bool reflect = desc.reflections && reflection.color_view != nullptr;
@@ -372,8 +388,33 @@ struct Ocean::Impl {
         submit(queue, enc);
     }
 
+    void build_footprint() {
+        foot_slice_tex = make_texture(
+            device, Ocean::kFootprintSize, Ocean::kFootprintSize, 1, WGPUTextureFormat_Depth32Float,
+            WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_TextureBinding, "adacpp.ocean_foot_slice");
+        foot_slice_view.reset(wgpuTextureCreateView(foot_slice_tex.get(), nullptr));
+        foot_tex = make_texture(device, kFootMaskSize, kFootMaskSize, 1, WGPUTextureFormat_RGBA8Unorm,
+                                WGPUTextureUsage_StorageBinding | WGPUTextureUsage_TextureBinding, "adacpp.ocean_foot");
+        foot_view.reset(wgpuTextureCreateView(foot_tex.get(), nullptr));
+        foot_uniform =
+            make_buffer(device, 16, WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst, "adacpp.ocean_foot_u");
+
+        ShaderModuleRef shader = make_shader(device, kOceanFootprintWGSL, "adacpp.ocean_foot_shader");
+        WGPUComputePipelineDescriptor pd = WGPU_COMPUTE_PIPELINE_DESCRIPTOR_INIT;
+        pd.label = sv("adacpp.ocean_foot_pipeline");
+        pd.layout = nullptr;
+        pd.compute.module = shader.get();
+        pd.compute.entryPoint = sv("main");
+        foot_pl.reset(wgpuDeviceCreateComputePipeline(device, &pd));
+        BindGroupLayoutRef layout(wgpuComputePipelineGetBindGroupLayout(foot_pl.get(), 0));
+        foot_bind = make_bind(
+            device, layout.get(),
+            {view_entry(0, foot_slice_view.get()), view_entry(1, foot_view.get()), buffer_entry(2, foot_uniform.get())},
+            "adacpp.ocean_foot_bind");
+    }
+
     void build_ocean_layout() {
-        WGPUBindGroupLayoutEntry e[6] = {};
+        WGPUBindGroupLayoutEntry e[7] = {};
         for (auto &x : e)
             x = WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
         e[0].binding = 0;
@@ -392,9 +433,13 @@ struct Ocean::Impl {
         e[5].binding = 5;
         e[5].visibility = WGPUShaderStage_Vertex | WGPUShaderStage_Fragment;
         e[5].sampler.type = WGPUSamplerBindingType_Filtering;
+        e[6].binding = 6;
+        e[6].visibility = WGPUShaderStage_Fragment;
+        e[6].texture.sampleType = WGPUTextureSampleType_Float;
+        e[6].texture.viewDimension = WGPUTextureViewDimension_2D;
         WGPUBindGroupLayoutDescriptor ld = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
         ld.label = sv("adacpp.ocean_layout");
-        ld.entryCount = 6;
+        ld.entryCount = 7;
         ld.entries = e;
         ocean_layout.reset(wgpuDeviceCreateBindGroupLayout(device, &ld));
 
@@ -407,6 +452,9 @@ struct Ocean::Impl {
         pld.bindGroupLayouts = layouts;
         pld.label = sv("adacpp.ocean_pipeline_layout");
         pipeline_layout.reset(wgpuDeviceCreatePipelineLayout(device, &pld));
+        pld.bindGroupLayoutCount = 3;
+        pld.label = sv("adacpp.ocean_seabed_pipeline_layout");
+        seabed_pipeline_layout.reset(wgpuDeviceCreatePipelineLayout(device, &pld));
 
         ocean_uniform =
             make_buffer(device, kOceanBytes, WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst, "adacpp.ocean_u");
@@ -567,12 +615,13 @@ struct Ocean::Impl {
                       view_entry(3, deriv_view.get()), view_entry(4, mom_view.get())},
                      "adacpp.ocean_cols_bind");
 
-        mesh = grid_mesh(device, queue, tier.grid_n, kGridRadius);
+        mesh = grid_mesh(device, queue, tier.spokes, tier.rings);
 
         ocean_bind = make_bind(device, ocean_layout.get(),
                                {buffer_entry(0, ocean_uniform.get()), view_entry(1, disp_sampled.get()),
                                 view_entry(2, deriv_sampled.get()), view_entry(3, mom_sampled.get()),
-                                view_entry(4, foam_sampled_view.get()), sampler_entry(5, sim_sampler.get())},
+                                view_entry(4, foam_sampled_view.get()), sampler_entry(5, sim_sampler.get()),
+                                view_entry(6, foot_view.get())},
                                "adacpp.ocean_bind");
 
         built_quality = desc.quality;
@@ -615,12 +664,41 @@ struct Ocean::Impl {
         wgpuQueueWriteBuffer(queue, sim_uniform.get(), 0, f, sizeof(f));
     }
 
-    void write_ocean_uniform(const Tier &tier, const std::array<float, 3> &cam, double time) {
-        // Snapped so the warped grid does not visibly swim relative to the simulated surface as the camera
-        // moves (classic clipmap practice); a few metres is well under the grid's own cell size already.
-        constexpr float kSnap = 4.0f;
-        const float cx = std::round(cam[0] / kSnap) * kSnap;
-        const float cy = std::round(cam[1] / kSnap) * kSnap;
+    // The camera is in the water, or low enough over it for a wave to reach it.
+    bool near_water() const {
+        return !view.ortho && view.eye[2] < desc.level_z + 15.0f;
+    }
+
+    bool seabed_drawn() const {
+        if (!desc.seabed)
+            return false;
+        if (desc.cutaway || near_water())
+            return true;
+        if (!desc.transparent)
+            return false;
+        const auto ext = fx::ocean_extinction(desc);
+        const float weakest = std::min({ext[0], ext[1], ext[2]});
+        return weakest * (desc.level_z - view.seabed_z) < 6.0f;
+    }
+
+    void write_ocean_uniform(const Tier &tier, double time) {
+        // The grid stands under the camera; where an orthographic view looks at the water instead, its "camera"
+        // being anywhere along its axis. It moves with the camera freely: its vertices only carry the waves
+        // their spacing can (ocean_shaders.h's surface_disp), so they do not visibly swim over the sea.
+        float cx = view.eye[0], cy = view.eye[1];
+        float h = std::max(std::fabs(view.eye[2] - desc.level_z), 1.0f);
+        if (view.ortho) {
+            h = std::max({view.half_height, view.half_width, 1.0f});
+            cx = view.middle[0];
+            cy = view.middle[1];
+            if (std::fabs(view.forward[2]) > 0.1f) {
+                const float t = (desc.level_z - view.eye[2]) / view.forward[2];
+                cx = view.eye[0] + view.forward[0] * t;
+                cy = view.eye[1] + view.forward[1] * t;
+            }
+        }
+        const float radius = std::max(kGridRadius, 20.0f * h);
+        const float k = std::asinh(radius / h);
         std::vector<float> L(tier.cascades), invL(tier.cascades);
         for (uint32_t c = 0; c < tier.cascades; ++c) {
             L[c] = desc.patch_size / float(1u << c);
@@ -644,7 +722,7 @@ struct Ocean::Impl {
             f[20 + c] = invL[c];
         }
         f[28] = float(tier.cascades);
-        f[29] = kGridRadius;
+        f[29] = radius;
         f[30] = 0.0015f; // unresolved capillary roughness added to the slope covariance
         f[31] = 1.0f;    // foam gain
         const auto sun = fx::ocean_sun_direction(sun_elevation, sun_azimuth);
@@ -654,23 +732,37 @@ struct Ocean::Impl {
         const auto ext = fx::ocean_extinction(desc);
         std::copy(ext.begin(), ext.end(), f + 36);
         f[39] = desc.transparent ? 1.0f : 0.0f;
+        if (desc.cutaway) {
+            f[40] = view.cut[0];
+            f[41] = view.cut[1];
+            f[42] = view.cut[0] * view.eye[0] + view.cut[1] * view.eye[1] + view.cut[3];
+            f[43] = 1.0f;
+        }
+        f[44] = desc.seabed ? view.seabed_z : -1e6f; // none: the water goes on down
+        const auto foot = foot_uniforms();
+        std::copy(foot.begin(), foot.end(), f + kFootUniforms);
+        f[52] = h;
+        f[53] = k;
+        f[54] = k / float(tier.rings);
+        f[55] = 2.0f * 3.14159265f / float(tier.spokes);
+        f[view.ortho ? 57 : 56] = 2.0f * view.half_height / std::max(view.pixels, 1.0f);
+        std::copy(view.forward.begin(), view.forward.end(), f + 60);
+        f[63] = view.ortho ? 1.0f : 0.0f;
+        std::copy(view.clip_to_rel.begin(), view.clip_to_rel.end(), f + 64);
         wgpuQueueWriteBuffer(queue, ocean_uniform.get(), 0, f, sizeof(f));
     }
 
-    void ensure_pipeline(const Tier &tier, WGPUTextureFormat color_format, WGPUTextureFormat depth_format,
-                         uint32_t samples) {
+    void ensure_pipelines(const Tier &tier, WGPUTextureFormat color_format, WGPUTextureFormat depth_format,
+                          uint32_t samples) {
         if (render_pipeline && built_color_format == color_format && built_depth_format == depth_format &&
             built_samples == samples && built_cascades == tier.cascades)
             return;
-        ShaderModuleRef shader = make_shader(
-            device, kOceanCommonWGSL + expand(kOceanSurfaceWGSL, tier.n, tier.cascades), "adacpp.ocean_surface");
-
         WGPUVertexAttribute attr = WGPU_VERTEX_ATTRIBUTE_INIT;
-        attr.format = WGPUVertexFormat_Float32x2;
+        attr.format = WGPUVertexFormat_Float32x3;
         attr.offset = 0;
         attr.shaderLocation = 0;
         WGPUVertexBufferLayout vbl = WGPU_VERTEX_BUFFER_LAYOUT_INIT;
-        vbl.arrayStride = 8;
+        vbl.arrayStride = 12;
         vbl.attributeCount = 1;
         vbl.attributes = &attr;
 
@@ -681,38 +773,47 @@ struct Ocean::Impl {
         bs.alpha.srcFactor = WGPUBlendFactor_One;
         bs.alpha.dstFactor = WGPUBlendFactor_OneMinusSrcAlpha;
         bs.alpha.operation = WGPUBlendOperation_Add;
-        WGPUColorTargetState ct = WGPU_COLOR_TARGET_STATE_INIT;
-        ct.format = color_format;
-        ct.blend = &bs;
-        ct.writeMask = WGPUColorWriteMask_All;
 
-        WGPUFragmentState fs = WGPU_FRAGMENT_STATE_INIT;
-        fs.module = shader.get();
-        fs.entryPoint = sv("fs");
-        fs.targetCount = 1;
-        fs.targets = &ct;
+        const std::string common = expand(kOceanCommonWGSL, tier.n, tier.cascades);
+        // `mesh`: the surface's grid, else a fullscreen triangle. `solid`: drawn with the opaque model.
+        auto pipeline = [&](const char *code, WGPUPipelineLayout layout, bool mesh, bool solid, const char *label) {
+            ShaderModuleRef shader = make_shader(device, common + expand(code, tier.n, tier.cascades), label);
+            WGPUColorTargetState ct = WGPU_COLOR_TARGET_STATE_INIT;
+            ct.format = color_format;
+            ct.blend = solid ? nullptr : &bs;
+            ct.writeMask = WGPUColorWriteMask_All;
 
-        WGPUDepthStencilState ds = WGPU_DEPTH_STENCIL_STATE_INIT;
-        ds.format = depth_format;
-        ds.depthWriteEnabled = WGPUOptionalBool_False;
-        ds.depthCompare = WGPUCompareFunction_GreaterEqual; // reversed-Z, same convention as renderer.cpp
-        ds.stencilFront.compare = WGPUCompareFunction_Always;
-        ds.stencilBack.compare = WGPUCompareFunction_Always;
+            WGPUFragmentState fs = WGPU_FRAGMENT_STATE_INIT;
+            fs.module = shader.get();
+            fs.entryPoint = sv("fs");
+            fs.targetCount = 1;
+            fs.targets = &ct;
 
-        WGPURenderPipelineDescriptor pd = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;
-        pd.label = sv("adacpp.ocean_pipeline");
-        pd.layout = pipeline_layout.get();
-        pd.vertex.module = shader.get();
-        pd.vertex.entryPoint = sv("vs");
-        pd.vertex.bufferCount = 1;
-        pd.vertex.buffers = &vbl;
-        pd.primitive.topology = WGPUPrimitiveTopology_TriangleList;
-        pd.primitive.cullMode = WGPUCullMode_None;
-        pd.depthStencil = &ds;
-        pd.multisample.count = samples;
-        pd.multisample.mask = 0xFFFFFFFFu;
-        pd.fragment = &fs;
-        render_pipeline.reset(wgpuDeviceCreateRenderPipeline(device, &pd));
+            WGPUDepthStencilState ds = WGPU_DEPTH_STENCIL_STATE_INIT;
+            ds.format = depth_format;
+            ds.depthWriteEnabled = solid ? WGPUOptionalBool_True : WGPUOptionalBool_False;
+            ds.depthCompare = WGPUCompareFunction_GreaterEqual; // reversed-Z, same convention as renderer.cpp
+            ds.stencilFront.compare = WGPUCompareFunction_Always;
+            ds.stencilBack.compare = WGPUCompareFunction_Always;
+
+            WGPURenderPipelineDescriptor pd = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;
+            pd.label = sv(label);
+            pd.layout = layout;
+            pd.vertex.module = shader.get();
+            pd.vertex.entryPoint = sv("vs");
+            pd.vertex.bufferCount = mesh ? 1 : 0;
+            pd.vertex.buffers = mesh ? &vbl : nullptr;
+            pd.primitive.topology = WGPUPrimitiveTopology_TriangleList;
+            pd.primitive.cullMode = WGPUCullMode_None;
+            pd.depthStencil = &ds;
+            pd.multisample.count = samples;
+            pd.multisample.mask = 0xFFFFFFFFu;
+            pd.fragment = &fs;
+            return RenderPipelineRef(wgpuDeviceCreateRenderPipeline(device, &pd));
+        };
+        render_pipeline = pipeline(kOceanSurfaceWGSL, pipeline_layout.get(), true, false, "adacpp.ocean_surface");
+        volume_pipeline = pipeline(kOceanVolumeWGSL, pipeline_layout.get(), false, false, "adacpp.ocean_volume");
+        seabed_pipeline = pipeline(kOceanSeabedWGSL, seabed_pipeline_layout.get(), false, true, "adacpp.ocean_seabed");
         built_color_format = color_format;
         built_depth_format = depth_format;
         built_samples = samples;
@@ -747,16 +848,17 @@ bool Ocean::enabled() const {
     return impl_->have_desc && impl_->desc.enabled;
 }
 
-void Ocean::simulate(WGPUCommandEncoder enc, double time, const std::array<float, 3> &cam_pos, float sun_elevation,
+void Ocean::simulate(WGPUCommandEncoder enc, double time, const OceanView &view, float sun_elevation,
                      float sun_azimuth) {
     auto &im = *impl_;
+    im.view = view;
     im.sun_elevation = sun_elevation;
     im.sun_azimuth = sun_azimuth;
     if (!enabled() || !im.sim_built)
         return;
     const Tier tier = tier_for(im.desc.quality);
     im.write_sim_uniform(tier, time);
-    im.write_ocean_uniform(tier, cam_pos, time);
+    im.write_ocean_uniform(tier, time);
     auto dispatch = [&](WGPUComputePipeline pl, WGPUBindGroup bind, uint32_t gx, uint32_t gy, uint32_t gz,
                         const char *label) {
         WGPUComputePassDescriptor cd = WGPU_COMPUTE_PASS_DESCRIPTOR_INIT;
@@ -779,13 +881,56 @@ void Ocean::simulate(WGPUCommandEncoder enc, double time, const std::array<float
     dispatch(im.cols_pl.get(), im.cols_bind.get(), tier.n, 1, tier.cascades, "adacpp.ocean_fft_cols");
 }
 
+WGPUTextureView Ocean::footprint_target() const {
+    return impl_->foot_slice_view.get();
+}
+
+void Ocean::encode_footprint(WGPUCommandEncoder enc, float min_x, float min_y, float size) {
+    auto &im = *impl_;
+    im.foot_min[0] = min_x;
+    im.foot_min[1] = min_y;
+    im.foot_size = size;
+    // simulate() has already written this frame's uniforms.
+    const auto foot = im.foot_uniforms();
+    wgpuQueueWriteBuffer(im.queue, im.ocean_uniform.get(), Impl::kFootUniforms * 4, foot.data(), sizeof(foot));
+    if (!(size > 0.0f))
+        return;
+    const float u[4] = {size / float(kFootprintSize), 0, 0, 0};
+    wgpuQueueWriteBuffer(im.queue, im.foot_uniform.get(), 0, u, sizeof(u));
+    WGPUComputePassDescriptor cd = WGPU_COMPUTE_PASS_DESCRIPTOR_INIT;
+    cd.label = sv("adacpp.ocean_foot");
+    WGPUComputePassEncoder cp = wgpuCommandEncoderBeginComputePass(enc, &cd);
+    wgpuComputePassEncoderSetPipeline(cp, im.foot_pl.get());
+    wgpuComputePassEncoderSetBindGroup(cp, 0, im.foot_bind.get(), 0, nullptr);
+    wgpuComputePassEncoderDispatchWorkgroups(cp, kFootMaskSize / 8, kFootMaskSize / 8, 1);
+    wgpuComputePassEncoderEnd(cp);
+    wgpuComputePassEncoderRelease(cp);
+}
+
+bool Ocean::seabed_drawn() const {
+    return enabled() && impl_->sim_built && impl_->seabed_drawn();
+}
+
+void Ocean::draw_seabed(WGPURenderPassEncoder pass, WGPUBindGroup frame_bind, WGPUBindGroup env_bind,
+                        WGPUTextureFormat color_format, WGPUTextureFormat depth_format, uint32_t sample_count) {
+    auto &im = *impl_;
+    if (!seabed_drawn())
+        return;
+    im.ensure_pipelines(tier_for(im.desc.quality), color_format, depth_format, sample_count);
+    wgpuRenderPassEncoderSetPipeline(pass, im.seabed_pipeline.get());
+    wgpuRenderPassEncoderSetBindGroup(pass, 0, frame_bind, 0, nullptr);
+    wgpuRenderPassEncoderSetBindGroup(pass, 1, im.ocean_bind.get(), 0, nullptr);
+    wgpuRenderPassEncoderSetBindGroup(pass, 2, env_bind, 0, nullptr);
+    wgpuRenderPassEncoderDraw(pass, 3, 1, 0, 0);
+}
+
 void Ocean::draw(WGPURenderPassEncoder pass, WGPUBindGroup frame_bind, WGPUBindGroup env_bind,
                  WGPUTextureFormat color_format, WGPUTextureFormat depth_format, uint32_t sample_count,
                  const OceanScene &scene, const OceanReflection &reflection) {
     auto &im = *impl_;
     if (!enabled() || !im.sim_built)
         return;
-    im.ensure_pipeline(tier_for(im.desc.quality), color_format, depth_format, sample_count);
+    im.ensure_pipelines(tier_for(im.desc.quality), color_format, depth_format, sample_count);
     im.write_scene(scene, reflection);
     wgpuRenderPassEncoderSetPipeline(pass, im.render_pipeline.get());
     wgpuRenderPassEncoderSetBindGroup(pass, 0, frame_bind, 0, nullptr);
@@ -799,6 +944,10 @@ void Ocean::draw(WGPURenderPassEncoder pass, WGPUBindGroup frame_bind, WGPUBindG
     wgpuRenderPassEncoderSetIndexBuffer(pass, im.mesh.ibuf.get(), WGPUIndexFormat_Uint32, 0,
                                         wgpuBufferGetSize(im.mesh.ibuf.get()));
     wgpuRenderPassEncoderDrawIndexed(pass, im.mesh.index_count, 1, 0, 0, 0);
+    if (im.desc.cutaway || im.near_water()) { // the shader decides whether the camera is in the water
+        wgpuRenderPassEncoderSetPipeline(pass, im.volume_pipeline.get());
+        wgpuRenderPassEncoderDraw(pass, 3, 1, 0, 0);
+    }
 }
 
 void Ocean::draw_sky(WGPURenderPassEncoder pass, WGPUBindGroup frame_bind, WGPUBindGroup env_bind,

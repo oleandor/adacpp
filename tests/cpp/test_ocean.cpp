@@ -34,6 +34,8 @@ void test_sanitize_defaults() {
     CHECK(s.patch_size == d.patch_size);
     CHECK(s.clarity == d.clarity);
     CHECK(s.transparent);
+    CHECK(s.seabed && s.water_depth == 0.0f);
+    CHECK(!s.cutaway && s.cutaway_direction == OceanCut::Camera && s.cutaway_position == 0.0f && !s.cutaway_steel);
 }
 
 void test_sanitize_clamps_bad_input() {
@@ -66,6 +68,58 @@ void test_sanitize_clamps_bad_input() {
     CHECK(sanitize_ocean(d).clarity == OceanDesc{}.clarity);
     CHECK(std::isfinite(s.level_z));
     CHECK(std::isfinite(s.wind_direction));
+    d.water_depth = 1e9f;
+    d.cutaway_position = -50.0f;
+    d.cutaway_direction = static_cast<OceanCut>(7u);
+    CHECK(sanitize_ocean(d).water_depth == 5000.0f);
+    CHECK(sanitize_ocean(d).cutaway_position == -4.0f);
+    CHECK(sanitize_ocean(d).cutaway_direction == OceanCut::Camera);
+    d.water_depth = d.cutaway_position = std::numeric_limits<float>::quiet_NaN();
+    CHECK(sanitize_ocean(d).water_depth == 0.0f && sanitize_ocean(d).cutaway_position == 0.0f);
+}
+
+void test_seabed_is_where_the_model_ends() {
+    OceanDesc d;
+    d.level_z = 3.0f;
+    const std::array<float, 6> standing{-10, -10, -40, 10, 10, 20}, hull{-10, -10, 2, 10, 10, 20};
+    CHECK(std::fabs(fx::ocean_seabed_z(d, standing) + 40.0f) < 0.1f);
+    CHECK(fx::ocean_seabed_z(d, standing) < -40.0f); // under the model's bottom, not in it
+    CHECK(fx::ocean_seabed_z(d, hull) == 3.0f - kOceanDefaultDepth);
+    d.water_depth = 100.0f;
+    CHECK(fx::ocean_seabed_z(d, standing) == -97.0f && fx::ocean_seabed_z(d, hull) == -97.0f);
+}
+
+void test_cut_plane_faces_the_viewer() {
+    const std::array<float, 6> box{0, -20, -30, 20, 40, 10}; // the middle at (10, 10), 10 and 30 to the ends
+    auto at = [](const std::array<float, 4> &c, float x, float y) { return c[0] * x + c[1] * y + c[3]; };
+    OceanDesc d;
+    // Turning with the camera: through the middle, across the view, the viewer on the plus side.
+    const std::array<float, 3> south{10, -90, 20}, north{10, 90, 20};
+    const std::array<float, 3> to_north{0, 0.8f, -0.6f}, up_n{0, 0.6f, 0.8f}, to_south{0, -0.8f, -0.6f},
+        up_s{0, -0.6f, 0.8f};
+    auto c = fx::ocean_cut_plane(d, box, south, to_north, up_n, false);
+    CHECK(std::fabs(at(c, 10, 10)) < 1e-3f && c[2] == 0.0f && std::fabs(c[1] + 1.0f) < 1e-5f);
+    CHECK(at(c, south[0], south[1]) > 0 && at(c, 10, 40) < 0);
+    c = fx::ocean_cut_plane(d, box, north, to_south, up_s, false);
+    CHECK(at(c, north[0], north[1]) > 0 && at(c, 10, -20) < 0);
+    // Straight down: across the top of the screen, no jump from a slightly tilted camera.
+    c = fx::ocean_cut_plane(d, box, {10, 10, 90}, {0, 0, -1}, {0, 1, 0}, true);
+    CHECK(std::fabs(c[1] + 1.0f) < 1e-5f && std::fabs(at(c, 10, 10)) < 1e-3f);
+    // Its position: a half of the way to the far end.
+    d.cutaway_position = 0.5f;
+    c = fx::ocean_cut_plane(d, box, south, to_north, up_n, false);
+    CHECK(std::fabs(at(c, 10, 25)) < 1e-3f);
+    // A fixed direction stays in the world and turns its face to the viewer.
+    d.cutaway_direction = OceanCut::X;
+    c = fx::ocean_cut_plane(d, box, {90, 0, 20}, {-1, 0, 0}, {0, 0, 1}, false);
+    CHECK(c[0] == 1.0f && std::fabs(at(c, 15, 0)) < 1e-3f);
+    c = fx::ocean_cut_plane(d, box, {-90, 0, 20}, {1, 0, 0}, {0, 0, 1}, false);
+    CHECK(c[0] == -1.0f && std::fabs(at(c, 15, 0)) < 1e-3f);
+    // A camera on the plane, or past it, keeps a little air in front of the face.
+    d.cutaway_direction = OceanCut::Camera;
+    d.cutaway_position = 0.0f;
+    c = fx::ocean_cut_plane(d, box, {10, 30, 0}, {0, 1, 0}, {0, 0, 1}, false);
+    CHECK(at(c, 10, 30) > 1.9f);
 }
 
 void test_extinction_follows_clarity_and_colour() {
@@ -217,6 +271,8 @@ int main() {
     test_sanitize_defaults();
     test_sanitize_clamps_bad_input();
     test_extinction_follows_clarity_and_colour();
+    test_seabed_is_where_the_model_ends();
+    test_cut_plane_faces_the_viewer();
     test_jonswap_peak_scales_with_wind_and_fetch();
     test_jonswap_spectrum_peaks_at_omega_peak();
     test_donelan_banner_normalised_and_symmetric();

@@ -387,6 +387,15 @@ OceanDesc ocean_from_json(const std::string &text) {
         if (o.contains("quality") && o["quality"].is_string())
             d.quality = o["quality"].get<std::string>() == "high" ? OceanQuality::High : OceanQuality::Low;
         d.reflections = flag(o, "reflections", d.reflections);
+        d.seabed = flag(o, "seabed", d.seabed);
+        d.water_depth = num(o, "waterDepth", d.water_depth);
+        d.cutaway = flag(o, "cutaway", d.cutaway);
+        if (o.contains("cutawayDirection") && o["cutawayDirection"].is_string()) {
+            const std::string dir = o["cutawayDirection"].get<std::string>();
+            d.cutaway_direction = dir == "x" ? OceanCut::X : dir == "y" ? OceanCut::Y : OceanCut::Camera;
+        }
+        d.cutaway_position = num(o, "cutawayPosition", d.cutaway_position);
+        d.cutaway_steel = flag(o, "cutawaySteel", d.cutaway_steel);
         return sanitize_ocean(d);
     });
 }

@@ -188,6 +188,13 @@ enum class OceanQuality : uint32_t {
     High = 1, // 6 cascades, 256x256 each (web-ocean's own tiering)
 };
 
+// Which way the ocean's cutaway faces (OceanDesc::cutaway).
+enum class OceanCut : uint32_t {
+    Camera = 0, // turns with the camera: always the water on the viewer's side that is taken away
+    X = 1,      // the plane x = constant (world), Y the plane y = constant; still the viewer's side
+    Y = 2,
+};
+
 // A wind-driven sea with one swell train, simulated with a Tessendorf FFT spectrum (ported from the MIT
 // licensed web-ocean project; see ocean_shaders.h and NOTICE) and drawn as a surface after the opaque model
 // and before the transparent one, against the renderer's own depth buffer: a structure above `level_z` is
@@ -232,7 +239,23 @@ struct OceanDesc {
     // outside its silhouette): on by default, off at OceanQuality::Low regardless of this flag (see
     // ocean_gpu.cpp's reflection_scale_for), so turning it off here only matters at High.
     bool reflections = true;
+    // A sand floor under the water, hollowed and darkened around the members that stand in it.
+    bool seabed = true;
+    // Metres of water over the seabed. 0 = where the model ends below the water, or kOceanDefaultDepth when it
+    // does not reach into it (fx::ocean_seabed_z).
+    float water_depth = 0.0f;
+    // The water (and the ground under it) cut open by a vertical plane, everything on the viewer's side of it
+    // taken away: a clean face like an aquarium's, with the submerged steel and the seabed behind it.
+    bool cutaway = false;
+    OceanCut cutaway_direction = OceanCut::Camera;
+    // Where the plane stands: 0 = through the middle of the model, +-1 = at its ends (along world x or y;
+    // for OceanCut::Camera + is away from the viewer). May go further out, up to +-4.
+    float cutaway_position = 0.0f;
+    // Cut the model at the same plane too (a section plane, with its caps). Off = the structure stays whole.
+    bool cutaway_steel = false;
 };
+
+inline constexpr float kOceanDefaultDepth = 30.0f;
 
 // Clamps every field of an OceanDesc to the range the simulation and shading are valid and stable over
 // (never NaN/negative where that would divide by zero or break the FFT), and defaults a non-positive
@@ -244,6 +267,14 @@ namespace fx {
 // brightest in (so exp(-3), about 5%, is left at `clarity` metres), more in the others -- red goes first in
 // blue or green water, which is why yellow steel turns green on its way down. ocean_shaders.h applies it.
 std::array<float, 3> ocean_extinction(const OceanDesc &desc);
+// World z of the seabed for a model with these bounds (min xyz, max xyz).
+float ocean_seabed_z(const OceanDesc &desc, const std::array<float, 6> &bounds);
+// The cutaway's plane as (nx, ny, nz, constant), nz = 0, its normal towards the viewer: the water is where
+// dot(n, p) + constant < 0. `forward` and `up` are the camera's axes (unit, world). In front of a perspective
+// camera it always stays at least 2 m away, so there is a face to look at.
+std::array<float, 4> ocean_cut_plane(const OceanDesc &desc, const std::array<float, 6> &bounds,
+                                     const std::array<float, 3> &eye, const std::array<float, 3> &forward,
+                                     const std::array<float, 3> &up, bool ortho);
 } // namespace fx
 
 // A point light, three.js' PointLight: `intensity` in candela, falling off as 1 / distance^decay and to
