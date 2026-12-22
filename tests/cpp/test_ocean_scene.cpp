@@ -715,6 +715,35 @@ void test_seabed(NativeDevice &dev) {
     CHECK(std::fabs(mean(standing, 10, 24, 1) - mean(shallow, 10, 24, 1)) < 0.5); // and 7 m from it
 }
 
+// The renderer's own camera, well outside a small model: its near plane does not cut the water in front of the
+// model away. A clip range the caller has set stays as it is.
+void test_controlled_camera_keeps_the_near_water(NativeDevice &dev) {
+    Stage s(dev, 20.0f);
+    add_quad(s.r, {-1, 0, -2, 1, 0, -2, 1, 0, 2, -1, 0, 2}, {1, 0, 0, 1});
+    s.r.set_camera_controlled(true);
+    s.r.camera().set_up_axis(UpAxis::Z);
+    CameraPose pose;
+    pose.eye = {0, -60, 6};
+    pose.target = {0, 0, 0};
+    pose.up = {0, 0, 1};
+    s.r.camera().set_pose(pose);
+    s.draw();
+    CHECK(s.r.camera().clip_range()[0] > 50); // without the sea it wraps the model
+    OceanDesc ocean;
+    ocean.enabled = true;
+    ocean.seabed = false;
+    std::array<int, 4> bottom[2];
+    for (int set = 0; set < 2; ++set) {
+        s.r.set_ocean(ocean);
+        s.r.camera().set_clip_range(set ? 0.05 : 0.0, set ? 500.0 : 0.0);
+        s.draw();
+        bottom[set] = s.at(Stage::kSize / 2, Stage::kSize - 4);
+    }
+    CHECK((s.r.camera().clip_range() == std::array<double, 2>{0.05, 500.0}));
+    for (int c = 0; c < 3; ++c)
+        CHECK(std::abs(bottom[0][c] - bottom[1][c]) <= 2);
+}
+
 // What goes through the surface is mirrored from its own waterline down, not from some way below it, and the
 // water beside it reflects nothing of it. The plate under the water stands between the mirrored camera and that
 // reflection: it is not part of it, though no section plane may cut it.
@@ -961,6 +990,7 @@ int main() {
     test_camera_under_water(*dev);
     test_far_plane_does_not_end_the_sea(*dev);
     test_seabed(*dev);
+    test_controlled_camera_keeps_the_near_water(*dev);
     test_reflection_starts_at_the_waterline(*dev);
     test_shadow_on_the_water(*dev);
     test_shadow_in_the_water(*dev);

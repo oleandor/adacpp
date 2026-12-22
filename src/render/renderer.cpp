@@ -4906,6 +4906,7 @@ void Renderer::apply_controlled_camera(uint32_t width, uint32_t height) {
     camera_.set_viewport(width, height);
     // Near and far follow what is in the scene now, helpers and all: nothing drawn falls outside them.
     camera_.set_scene_bounds(bounds());
+    camera_.set_open_foreground(impl_->ocean_sys->enabled());
     impl_->view = camera_.view();
     impl_->proj = camera_.projection_reversed_z(camera_.aspect());
     impl_->ortho = camera_.orthographic();
